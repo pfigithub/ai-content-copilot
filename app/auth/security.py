@@ -1,6 +1,7 @@
 import logging
 import hashlib
 import secrets
+import unicodedata
 
 from datetime import datetime, timedelta, timezone
 
@@ -47,6 +48,25 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     except VerifyMismatchError:
         return False
 
+def hash_security_answer(answer: str) -> str:
+    """Hash a normalized security answer with Argon2id.
+
+    Unlike `hash_password`, this does NOT enforce a minimum length:
+    security answers are naturally short (e.g., "blue", "paris",
+    "fluffy"), and the input schema already enforces a 4-character
+    minimum before this function is called.
+    """
+    if not answer:
+        raise ValueError("Security answer cannot be empty.")
+    return _hasher.hash(answer)
+
+
+def verify_security_answer(plain: str, hashed: str) -> bool:
+    """Constant-time verification of a security answer hash."""
+    try:
+        return _hasher.verify(hashed, plain)
+    except VerifyMismatchError:
+        return False
 
 # ------------------------------------------------------------------ #
 # JWT access tokens                                                   #
@@ -136,3 +156,34 @@ def get_dummy_hash() -> str:
     unknown username from a wrong password by response time.
     """
     return _DUMMY_HASH
+
+# ------------------------------------------------------------------ #
+# Security question / answer policy (password reset)                 #
+# ------------------------------------------------------------------ #
+
+# Maximum wrong attempts before the account is locked for a period.
+PASSWORD_RESET_MAX_ATTEMPTS = 3
+
+# How long a reset request remains valid from creation.
+PASSWORD_RESET_REQUEST_TTL_MINUTES = 30
+
+# After admin approval, the user has this many minutes to set a new
+# password. This is deliberately separate from the request TTL: an
+# admin might approve at minute 28 of a 30-minute window, and the
+# user would otherwise have only 2 minutes to act.
+PASSWORD_RESET_APPROVED_TTL_MINUTES = 15
+
+
+def normalize_security_answer(answer: str) -> str:
+    """Normalize a security answer for case-insensitive comparison.
+
+    - NFC Unicode normalization so visually identical strings compare
+      equal regardless of how the user typed them (e.g., combining
+      accents vs. precomposed characters).
+    - Strips surrounding whitespace so " My answer " == "my answer".
+    - Lowercases so "Answer" == "answer".
+
+    The normalized form is what gets hashed at registration, and the
+    same normalization is applied before verification on reset.
+    """
+    return unicodedata.normalize("NFC", answer).strip().lower()

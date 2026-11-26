@@ -77,3 +77,17 @@ def get_refresh_token_repository(request: Request):
             detail="Refresh token repository is not initialised.",
         )
     return repo
+
+
+def get_password_reset_request_repository(request: Request):
+    """Retrieve the application-wide password reset request repository."""
+    repo = getattr(request.app.state, "password_reset_request_repository", None)
+    if repo is None:
+        logger.error(
+            "Password reset request repository is not initialised on app.state."
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Password reset request repository is not initialised.",
+        )
+    return repo

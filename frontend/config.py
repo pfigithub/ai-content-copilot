@@ -8,14 +8,35 @@ API_BASE = os.getenv(
     "http://127.0.0.1:8000",
 ).rstrip("/")
 
-# Endpoints — centralised here so path changes require one edit.
+# Auth endpoints
 AUTH_LOGIN = f"{API_BASE}/api/v1/auth/login"
 AUTH_REGISTER = f"{API_BASE}/api/v1/auth/register"
 AUTH_ME = f"{API_BASE}/api/v1/auth/me"
-AUTH_REFRESH = f"{API_BASE}/api/v1/auth/refresh"
 AUTH_LOGOUT = f"{API_BASE}/api/v1/auth/logout"
-AUTH_ADMIN_USERS = f"{API_BASE}/api/v1/auth/admin/users"
+AUTH_REFRESH = f"{API_BASE}/api/v1/auth/refresh"
 AUTH_CHANGE_PASSWORD = f"{API_BASE}/api/v1/auth/change-password"
+
+# Password reset flow (security question + admin approval)
+AUTH_PASSWORD_RESET_INITIATE = (
+    f"{API_BASE}/api/v1/auth/password-reset/initiate"
+)
+AUTH_PASSWORD_RESET_ANSWER = (
+    f"{API_BASE}/api/v1/auth/password-reset/answer"
+)
+AUTH_PASSWORD_RESET_STATUS = (
+    f"{API_BASE}/api/v1/auth/password-reset/status"
+)
+AUTH_PASSWORD_RESET_CONFIRM = (
+    f"{API_BASE}/api/v1/auth/password-reset/confirm"
+)
+
+# Admin endpoints
+AUTH_ADMIN_USERS = f"{API_BASE}/api/v1/auth/admin/users"
+AUTH_ADMIN_PASSWORD_RESETS = (
+    f"{API_BASE}/api/v1/auth/admin/password-resets"
+)
+
+# Content endpoints
 CHAT_URL = f"{API_BASE}/api/v1/chat/"
 CONTENT_ANALYZE = f"{API_BASE}/api/v1/content/analyze-content"
 CONTENT_PDF = f"{API_BASE}/api/v1/content/analyze-pdf"

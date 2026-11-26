@@ -23,6 +23,14 @@ from app.api.v1.endpoints.ingestion import router as ingestion_router
 from app.api.v1.endpoints.memory import router as memory_router
 from app.api.v1.endpoints.rag import router as rag_router
 from app.auth.memory_repository import InMemoryAuthRepository
+from app.auth.password_reset_request_repository import (
+    InMemoryPasswordResetRequestRepository,
+    PostgresPasswordResetRequestRepository,
+)
+from app.auth.refresh_repository import (
+    InMemoryRefreshTokenRepository,
+    PostgresRefreshTokenRepository,
+)
 from app.auth.repository import AuthRepository
 from app.exception_handlers import (
     app_error_handler,
@@ -58,7 +66,6 @@ def configure_app_resources(
     application.state.checkpointer = checkpointer
     application.state.memory_services = memory_services
 
-    # Create the RAG graph once so ingestion can share its vector store.
     rag_graph = RAGGraph(
         store=store,
         checkpointer=checkpointer,
@@ -68,7 +75,6 @@ def configure_app_resources(
 
     application.state.rag_graph = rag_graph
 
-    # Ingested chunks must go into the same collection used by retrieval.
     application.state.document_ingestion_service = DocumentIngestionService(
         store=rag_graph.retriever.store
     )
@@ -93,23 +99,23 @@ def create_app(
             checkpointer = InMemorySaver()
             proposal_repository = InMemoryMemoryProposalRepository()
 
-            # Register an in-memory auth repository so that auth
-            # endpoints and dependencies work under APP_ENV=test.
-            # Without this, protected endpoints would raise 500 because
-            # application.state.auth_repository would not exist.
+            # Auth repository (users table equivalent).
             auth_repository = InMemoryAuthRepository()
             await auth_repository.setup()
             application.state.auth_repository = auth_repository
-            
-            # Register an in-memory refresh token repository so that
-            # /auth/refresh and /auth/logout work under APP_ENV=test.
-            from app.auth.refresh_repository import (
-                InMemoryRefreshTokenRepository,
-            )
+
+            # Refresh token repository (sessions per device).
             refresh_token_repository = InMemoryRefreshTokenRepository()
             await refresh_token_repository.setup()
             application.state.refresh_token_repository = (
                 refresh_token_repository
+            )
+
+            # Password reset requests (security question + admin approval).
+            reset_request_repo = InMemoryPasswordResetRequestRepository()
+            await reset_request_repo.setup()
+            application.state.password_reset_request_repository = (
+                reset_request_repo
             )
 
             configure_app_resources(
@@ -133,8 +139,8 @@ def create_app(
                 AsyncPostgresSaver.from_conn_string(postgres_uri)
             )
 
-            # This pool is created inside the worker lifecycle. It is used
-            # for transactional proposal decisions and row-level locking.
+            # Connection pool for transactional repository operations
+            # (proposals, auth, refresh tokens, password reset requests).
             proposal_pool = AsyncConnectionPool(
                 conninfo=postgres_uri,
                 min_size=1,
@@ -152,23 +158,26 @@ def create_app(
             )
             await proposal_repository.setup()
 
-            # Register the PostgreSQL-backed auth repository and
-            # ensure the bootstrap admin exists.
+            # Auth first — its `users` table is referenced by foreign
+            # keys from refresh_sessions and password_reset_requests.
             auth_repository = AuthRepository(pool=proposal_pool)
             await auth_repository.setup()
             application.state.auth_repository = auth_repository
-                        # Register the PostgreSQL-backed refresh token repository.
-            # The `refresh_sessions` table references `users`, so the
-            # auth table must already exist.
-            from app.auth.refresh_repository import (
-                PostgresRefreshTokenRepository,
-            )
+
             refresh_token_repository = PostgresRefreshTokenRepository(
                 pool=proposal_pool
             )
             await refresh_token_repository.setup()
             application.state.refresh_token_repository = (
                 refresh_token_repository
+            )
+
+            reset_request_repo = PostgresPasswordResetRequestRepository(
+                pool=proposal_pool
+            )
+            await reset_request_repo.setup()
+            application.state.password_reset_request_repository = (
+                reset_request_repo
             )
 
             await store.setup()
@@ -181,10 +190,7 @@ def create_app(
                 proposal_repository=proposal_repository,
             )
 
-            # All database resources remain open for the application lifetime.
             yield
-
-        # AsyncExitStack closes the proposal pool, store, and checkpointer.
 
     application = FastAPI(
         title="AI Content Copilot",

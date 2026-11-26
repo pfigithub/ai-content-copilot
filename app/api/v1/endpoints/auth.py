@@ -6,23 +6,41 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from app.auth.dependencies import (
     get_auth_repository,
     get_current_user_record,
+    get_password_reset_request_repository,
     get_refresh_token_repository,
     require_admin,
+)
+from app.auth.password_reset_request_repository import (
+    PasswordResetRequestRepository,
 )
 from app.auth.refresh_repository import RotationStatus
 from app.auth.repository import AuthRepository, UserRecord
 from app.auth.security import (
     ACCESS_TOKEN_TTL_SECONDS,
+    PASSWORD_RESET_MAX_ATTEMPTS,
+    PASSWORD_RESET_REQUEST_TTL_MINUTES,
+    PASSWORD_RESET_APPROVED_TTL_MINUTES,
     REFRESH_TOKEN_TTL_SECONDS,
     create_access_token,
     create_refresh_token,
     get_dummy_hash,
     hash_password,
     hash_refresh_token,
+    hash_security_answer,
+    normalize_security_answer,
     verify_password,
+    verify_security_answer,
 )
+from app.config import settings
 from app.models.auth_schemas import (
     ChangePasswordRequest,
+    PasswordResetAdminListItem,
+    PasswordResetAnswerRequest,
+    PasswordResetAnswerResponse,
+    PasswordResetConfirmRequest,
+    PasswordResetInitiateRequest,
+    PasswordResetInitiateResponse,
+    PasswordResetStatusResponse,
     RefreshRequest,
     TokenResponse,
     UserLoginRequest,
@@ -41,6 +59,7 @@ def _to_profile(user: UserRecord) -> UserProfileResponse:
     return UserProfileResponse(
         id=user["id"],
         username=user["username"],
+        email=user["email"],
         role=user["role"],
         status=user["status"],
     )
@@ -51,13 +70,7 @@ async def _issue_token_pair(
     refresh_repo,
     family_id: str | None = None,
 ) -> TokenResponse:
-    """Create and persist a fresh access + refresh token pair.
-
-    Shared by /login and /refresh. The refresh session is persisted
-    BEFORE the access token is returned, so a database failure cannot
-    leave a client holding an access token that has no matching
-    refresh session.
-    """
+    """Create and persist a fresh access + refresh token pair."""
     raw_refresh = create_refresh_token()
     refresh_hash = hash_refresh_token(raw_refresh)
     expires_at = datetime.now(timezone.utc) + timedelta(
@@ -106,19 +119,36 @@ async def register_user(
             detail="Username is already taken.",
         )
 
+    existing_email = await repo.get_user_by_email(request.email)
+    if existing_email:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Email is already registered.",
+        )
+
     hashed = hash_password(request.password)
+
+    # Hash the security answer only if one was provided.
+    answer_hash = ""
+    if request.security_answer:
+        answer_hash = hash_security_answer(
+            normalize_security_answer(request.security_answer)
+        )
 
     try:
         new_user = await repo.create_user(
             username=request.username,
+            email=request.email,
             password_hash=hashed,
+            security_question=request.security_question,
+            security_answer_hash=answer_hash,
             role="user",
             status="pending",
         )
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Username is already taken.",
+            detail="Username or email is already taken.",
         ) from exc
 
     return _to_profile(new_user)
@@ -172,12 +202,7 @@ async def refresh_token_pair(
     user_repo: AuthRepository = Depends(get_auth_repository),
     refresh_repo=Depends(get_refresh_token_repository),
 ) -> TokenResponse:
-    """Rotate a refresh token and return a new access/refresh pair.
-
-    The presented refresh token is consumed (rotated). Reusing a rotated
-    token is treated as suspected theft: the entire token family is
-    revoked and the caller must log in again.
-    """
+    """Rotate a refresh token and return a new access/refresh pair."""
     old_hash = hash_refresh_token(request.refresh_token)
     new_raw = create_refresh_token()
     new_hash = hash_refresh_token(new_raw)
@@ -188,8 +213,6 @@ async def refresh_token_pair(
     result = await refresh_repo.rotate(old_hash, new_hash, new_expires_at)
 
     if result.status != RotationStatus.OK:
-        # All non-OK outcomes present the same client-facing message so
-        # an attacker cannot tell "expired" from "reuse detected".
         if result.status == RotationStatus.REUSE_DETECTED:
             logger.warning(
                 "Refresh token reuse detected at endpoint; family revoked."
@@ -203,8 +226,6 @@ async def refresh_token_pair(
     user = await user_repo.get_user_by_id(result.new_record.user_id)
 
     if user is None or user["status"] != "active":
-        # The user was deleted or suspended between login and refresh.
-        # Revoke the token we just issued so it cannot be used again.
         await refresh_repo.revoke_session(new_hash)
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -229,15 +250,258 @@ async def logout_session(
     request: RefreshRequest,
     refresh_repo=Depends(get_refresh_token_repository),
 ) -> None:
-    """Revoke the supplied refresh token.
-
-    Always returns 204, even when the token is unknown or already
-    revoked, so an attacker cannot probe which tokens exist. The
-    matching access token (if still valid) is left alone; it will
-    expire on its own within 15 minutes.
-    """
+    """Revoke the supplied refresh token. Always returns 204."""
     token_hash = hash_refresh_token(request.refresh_token)
     await refresh_repo.revoke_session(token_hash)
+
+
+# ---------------------------------------------------------------- #
+# Password reset (security question + admin approval)              #
+# ---------------------------------------------------------------- #
+
+
+@router.post(
+    "/password-reset/initiate",
+    response_model=PasswordResetInitiateResponse,
+)
+async def initiate_password_reset(
+    request: PasswordResetInitiateRequest,
+    user_repo: AuthRepository = Depends(get_auth_repository),
+    reset_repo: PasswordResetRequestRepository = Depends(
+        get_password_reset_request_repository
+    ),
+) -> PasswordResetInitiateResponse:
+    """Create a password reset request and reveal the security question.
+
+    Returns 404 when the username is unknown, 429 when the account is
+    locked out, and 400 when no security question has been configured.
+    """
+    user = await user_repo.get_user_by_username(request.username)
+
+    if user is None or user["status"] != "active":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No active account with that username.",
+        )
+
+    now = datetime.now(timezone.utc)
+    locked_until = user["password_reset_locked_until"]
+    if locked_until is not None and locked_until > now:
+        retry_after = int((locked_until - now).total_seconds())
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed attempts. Try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    if not user["security_question"] or not user["security_answer_hash"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "No security question is configured for this account. "
+                "Contact an administrator."
+            ),
+        )
+
+    # Expire any prior active request so only one is live at a time.
+    await reset_repo.expire_active_for_user(user["id"])
+
+    record = await reset_repo.create(
+        user_id=user["id"],
+        ttl_minutes=PASSWORD_RESET_REQUEST_TTL_MINUTES,
+    )
+
+    # In-memory test repository needs user info for the admin listing.
+    register_info = getattr(reset_repo, "register_user_info", None)
+    if register_info is not None:
+        register_info(user["id"], user["username"], user["email"])
+
+    return PasswordResetInitiateResponse(
+        request_id=record.id,
+        security_question=user["security_question"],
+    )
+
+
+@router.post(
+    "/password-reset/answer",
+    response_model=PasswordResetAnswerResponse,
+)
+async def answer_security_question(
+    request: PasswordResetAnswerRequest,
+    user_repo: AuthRepository = Depends(get_auth_repository),
+    reset_repo: PasswordResetRequestRepository = Depends(
+        get_password_reset_request_repository
+    ),
+) -> PasswordResetAnswerResponse:
+    """Verify the user's security answer.
+
+    On the third wrong answer, the account is locked for
+    settings.password_reset_lockout_hours, and the request is expired.
+    """
+    record = await reset_repo.get(request.request_id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Reset request not found.",
+        )
+
+    if record.status != "pending_question":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Reset request is not accepting answers.",
+        )
+
+    now = datetime.now(timezone.utc)
+    if record.expires_at <= now:
+        await reset_repo.update_status(record.id, "expired")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Reset request has expired.",
+        )
+
+    user = await user_repo.get_user_by_id(record.user_id)
+    if user is None or user["status"] != "active":
+        await reset_repo.update_status(record.id, "expired")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Account is not active.",
+        )
+
+    normalized = normalize_security_answer(request.answer)
+    if not verify_security_answer(normalized, user["security_answer_hash"]):
+        attempts = await reset_repo.increment_attempts(record.id)
+
+        if attempts >= PASSWORD_RESET_MAX_ATTEMPTS:
+            lock_until = now + timedelta(
+                hours=settings.password_reset_lockout_hours
+            )
+            await user_repo.set_password_reset_lock(user["id"], lock_until)
+            await reset_repo.update_status(record.id, "expired")
+            logger.warning(
+                "Password reset locked out for user %s after %d attempts",
+                user["username"],
+                attempts,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=(
+                    "Too many failed attempts. "
+                    "Account locked for "
+                    f"{settings.password_reset_lockout_hours} hours."
+                ),
+            )
+
+        remaining = PASSWORD_RESET_MAX_ATTEMPTS - attempts
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"Incorrect answer. {remaining} attempt(s) remaining.",
+        )
+
+    # Correct answer: move to admin approval queue.
+    await reset_repo.update_status(record.id, "pending_approval")
+    return PasswordResetAnswerResponse(status="pending_approval")
+
+
+@router.get(
+    "/password-reset/status/{request_id}",
+    response_model=PasswordResetStatusResponse,
+)
+async def get_password_reset_status(
+    request_id: str,
+    reset_repo: PasswordResetRequestRepository = Depends(
+        get_password_reset_request_repository
+    ),
+) -> PasswordResetStatusResponse:
+    """Poll the status of a reset request (used by the frontend)."""
+    record = await reset_repo.get(request_id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Reset request not found.",
+        )
+
+    now = datetime.now(timezone.utc)
+    if record.expires_at <= now and record.status in (
+        "pending_question",
+        "pending_approval",
+    ):
+        await reset_repo.update_status(record.id, "expired")
+        return PasswordResetStatusResponse(status="expired")
+
+    return PasswordResetStatusResponse(status=record.status)
+
+
+@router.post(
+    "/password-reset/confirm",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def confirm_password_reset(
+    request: PasswordResetConfirmRequest,
+    user_repo: AuthRepository = Depends(get_auth_repository),
+    reset_repo: PasswordResetRequestRepository = Depends(
+        get_password_reset_request_repository
+    ),
+    refresh_repo=Depends(get_refresh_token_repository),
+) -> None:
+    """Set a new password after an admin has approved the request."""
+    record = await reset_repo.get(request.request_id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Reset request not found.",
+        )
+
+    if record.status != "approved":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Reset request has not been approved.",
+        )
+
+    now = datetime.now(timezone.utc)
+    if record.expires_at <= now:
+        await reset_repo.update_status(record.id, "expired")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Reset request has expired.",
+        )
+
+    user = await user_repo.get_user_by_id(record.user_id)
+    if user is None or user["status"] != "active":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Account is not active.",
+        )
+
+    if verify_password(request.new_password, user["password_hash"]):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="New password must be different from the current one.",
+        )
+
+    new_hash = hash_password(request.new_password)
+    updated = await user_repo.update_password(user["id"], new_hash)
+    if not updated:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Account no longer exists.",
+        )
+
+    await reset_repo.update_status(record.id, "consumed")
+    # Clear any leftover lockout (a successful reset means the user is
+    # back in control of the account).
+    await user_repo.set_password_reset_lock(user["id"], None)
+
+    revoked = await refresh_repo.revoke_all_for_user(user["id"])
+    logger.info(
+        "Password reset completed for user %s (revoked %d sessions)",
+        user["username"],
+        revoked,
+    )
+
+
+# ---------------------------------------------------------------- #
+# Change password (authenticated)                                  #
+# ---------------------------------------------------------------- #
 
 
 @router.post(
@@ -250,26 +514,7 @@ async def change_password(
     user_repo: AuthRepository = Depends(get_auth_repository),
     refresh_repo=Depends(get_refresh_token_repository),
 ) -> None:
-    """Change the caller's password after verifying the current one.
-
-    On success:
-      1. The stored hash is replaced with the hash of the new password.
-      2. Every refresh token belonging to this user is revoked, so all
-         devices (including the current one) are effectively logged out
-         once their 15-minute access token expires.
-
-    The current access token remains valid until it expires. We do NOT
-    maintain a JWT blocklist for this case, because the short TTL already
-    bounds the exposure to 15 minutes and a blocklist would complicate
-    every protected endpoint.
-
-    Steps are ordered so that an attacker who somehow has a valid access
-    token but NOT the current password cannot change the password:
-      1. Verify the current password first (401 on mismatch).
-      2. Refuse if the new password equals the current one (422).
-      3. Only then persist and revoke.
-    """
-    # 1. Proof of identity: the caller must know the current password.
+    """Change the caller's password after verifying the current one."""
     if not verify_password(request.current_password, user["password_hash"]):
         logger.warning(
             "Failed password change attempt for user %s",
@@ -280,36 +525,27 @@ async def change_password(
             detail="Current password is incorrect.",
         )
 
-    # 2. No-op guard: a user who enters the same value twice almost
-    #    certainly made a mistake. Silently accepting would be confusing.
     if request.current_password == request.new_password:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="New password must be different from the current one.",
         )
 
-    # 3. Hash the new password and persist it.
     new_hash = hash_password(request.new_password)
-
     updated = await user_repo.update_password(user["id"], new_hash)
     if not updated:
-        # The account disappeared between the status check and the
-        # update. Treat as authentication failure, not server error.
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Account no longer exists.",
         )
 
-    # 4. Revoke every refresh session for this user. This is the OWASP
-    #    ASVS 2.5.5 requirement: "verify that a password change results
-    #    in the invalidation of all other sessions".
     revoked = await refresh_repo.revoke_all_for_user(user["id"])
-
     logger.info(
         "Password changed for user %s (revoked %d refresh sessions)",
         user["username"],
         revoked,
     )
+
 
 @router.get("/me", response_model=UserProfileResponse)
 async def read_current_user(
@@ -343,6 +579,117 @@ async def list_users(
         ) from exc
 
     return [_to_profile(u) for u in users]
+
+
+@router.get(
+    "/admin/password-resets",
+    response_model=list[PasswordResetAdminListItem],
+)
+async def list_password_reset_requests(
+    status_filter: str = "pending_approval",
+    reset_repo: PasswordResetRequestRepository = Depends(
+        get_password_reset_request_repository
+    ),
+    _admin: UserRecord = Depends(require_admin),
+) -> list[PasswordResetAdminListItem]:
+    """List password reset requests, filtered by status."""
+    try:
+        rows = await reset_repo.list_with_user(status_filter)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+    return [
+        PasswordResetAdminListItem(
+            request_id=row.request.id,
+            user_id=row.request.user_id,
+            username=row.username,
+            email=row.email,
+            status=row.request.status,
+            attempts=row.request.attempts,
+            created_at=row.request.created_at.isoformat(),
+            expires_at=row.request.expires_at.isoformat(),
+        )
+        for row in rows
+    ]
+
+
+@router.post(
+    "/admin/password-resets/{request_id}/approve",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def approve_password_reset(
+    request_id: str,
+    reset_repo: PasswordResetRequestRepository = Depends(
+        get_password_reset_request_repository
+    ),
+    _admin: UserRecord = Depends(require_admin),
+) -> None:
+    """Approve a password reset request, allowing the user to set a new password."""
+    record = await reset_repo.get(request_id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Reset request not found.",
+        )
+
+    if record.status != "pending_approval":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Request is in status '{record.status}', not pending_approval.",
+        )
+
+    # Extend the expiry window so the user has a fresh 15 minutes to
+    # complete the reset after approval. Without this, a late approval
+    # would leave almost no time for the user to act.
+    new_expires = datetime.now(timezone.utc) + timedelta(
+        minutes=PASSWORD_RESET_APPROVED_TTL_MINUTES
+    )
+    await reset_repo.extend_expiry(request_id, new_expires)
+    await reset_repo.update_status(request_id, "approved")
+
+    logger.info(
+        "Admin %s approved password reset request %s "
+        "(expires at %s)",
+        _admin["username"],
+        request_id,
+        new_expires.isoformat(),
+    )
+
+
+@router.post(
+    "/admin/password-resets/{request_id}/reject",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def reject_password_reset(
+    request_id: str,
+    reset_repo: PasswordResetRequestRepository = Depends(
+        get_password_reset_request_repository
+    ),
+    _admin: UserRecord = Depends(require_admin),
+) -> None:
+    """Reject a password reset request."""
+    record = await reset_repo.get(request_id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Reset request not found.",
+        )
+
+    if record.status != "pending_approval":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Request is in status '{record.status}', not pending_approval.",
+        )
+
+    await reset_repo.update_status(request_id, "rejected")
+    logger.info(
+        "Admin %s rejected password reset request %s",
+        _admin["username"],
+        request_id,
+    )
 
 
 @router.post(
@@ -386,7 +733,7 @@ async def suspend_user(
     repo: AuthRepository = Depends(get_auth_repository),
     admin: UserRecord = Depends(require_admin),
 ) -> UserProfileResponse:
-    """Suspend an active account. Effect is immediate on next request."""
+    """Suspend an active account."""
     if user_id == admin["id"]:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

@@ -42,6 +42,10 @@ class Settings(BaseSettings):
     first_superuser_username: str = ""
     first_superuser_password: str = ""
 
+    # Password reset policy (see app.auth.security for TTL constants).
+    # Lockout after this many wrong security answers.
+    password_reset_lockout_hours: int = 24
+
     model_config = SettingsConfigDict(
         env_file=".env",
         extra="ignore",

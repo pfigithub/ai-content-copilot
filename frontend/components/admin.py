@@ -1,9 +1,16 @@
-"""Admin panel: manage user accounts across their lifecycle."""
+"""Admin panel: manage user accounts and password reset requests."""
 
 import streamlit as st
 
+try:
+    from streamlit_autorefresh import st_autorefresh
+except ImportError:
+    # If the package is missing, the admin panel falls back to a
+    # manual "Refresh" button only.
+    st_autorefresh = None
+
 from frontend.api_client import delete, get, post, show_error
-from frontend.config import AUTH_ADMIN_USERS
+from frontend.config import AUTH_ADMIN_PASSWORD_RESETS, AUTH_ADMIN_USERS
 
 
 def _fetch_users(status: str) -> list[dict]:
@@ -63,14 +70,92 @@ def _render_section(
                     show_error(resp)
 
 
-def render() -> None:
-    st.markdown("#### 🛡️ User Management")
+def _render_password_resets() -> None:
+    st.markdown("#### 🔑 Password Reset Requests")
     st.caption(
-        "Approve new accounts, suspend active users, or delete accounts."
+        "Users who answered their security question correctly appear here. "
+        "Before approving, verify the user's identity through a separate "
+        "channel (phone, direct message, etc.)."
     )
 
-    tab_pending, tab_active, tab_suspended = st.tabs(
-        ["⏳ Pending", "✅ Active", "⛔ Suspended"]
+    response = get(
+        AUTH_ADMIN_PASSWORD_RESETS,
+        params={"status_filter": "pending_approval"},
+    )
+    if not response.ok:
+        show_error(response)
+        return
+
+    requests_list = response.json()
+
+    if not requests_list:
+        st.info("No pending password reset requests.")
+        return
+
+    for req in requests_list:
+        col1, col2, col3 = st.columns([4, 1, 1])
+
+        with col1:
+            created = req.get("created_at", "")[:16].replace("T", " ")
+            st.markdown(
+                f"**{req['username']}** · `{req['email']}` · "
+                f"attempts: `{req['attempts']}` · "
+                f"created: `{created}`"
+            )
+
+        with col2:
+            if st.button(
+                "Approve",
+                key=f"reset_approve_{req['request_id']}",
+                use_container_width=True,
+            ):
+                resp = post(
+                    f"{AUTH_ADMIN_PASSWORD_RESETS}/"
+                    f"{req['request_id']}/approve"
+                )
+                if resp.status_code == 204:
+                    st.success("Approved.")
+                    st.rerun()
+                else:
+                    show_error(resp)
+
+        with col3:
+            if st.button(
+                "Reject",
+                key=f"reset_reject_{req['request_id']}",
+                use_container_width=True,
+            ):
+                resp = post(
+                    f"{AUTH_ADMIN_PASSWORD_RESETS}/"
+                    f"{req['request_id']}/reject"
+                )
+                if resp.status_code == 204:
+                    st.success("Rejected.")
+                    st.rerun()
+                else:
+                    show_error(resp)
+
+
+def render() -> None:
+    st.markdown("#### 🛡️ User Management")
+
+    # Auto-refresh the admin panel every 10 seconds so new pending
+    # users and password reset requests appear without requiring a
+    # browser refresh (which would lose the entire session).
+    if st_autorefresh is not None:
+        st_autorefresh(interval=10000, key="admin_panel_poll")
+
+    if st.button("🔄 Refresh now", key="admin_manual_refresh",
+                 use_container_width=False):
+        st.rerun()
+
+    st.caption(
+        "Approve new accounts, suspend active users, delete accounts, "
+        "or handle password reset requests."
+    )
+
+    tab_pending, tab_active, tab_suspended, tab_resets = st.tabs(
+        ["⏳ Pending", "✅ Active", "⛔ Suspended", "🔑 Password Resets"]
     )
 
     with tab_pending:
@@ -97,3 +182,6 @@ def render() -> None:
             empty_msg="No suspended users.",
             show_delete=True,
         )
+
+    with tab_resets:
+        _render_password_resets()
