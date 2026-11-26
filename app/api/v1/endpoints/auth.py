@@ -34,6 +34,7 @@ from app.auth.security import (
 from app.config import settings
 from app.models.auth_schemas import (
     ChangePasswordRequest,
+    ChangeUsernameRequest,
     PasswordResetAdminListItem,
     PasswordResetAnswerRequest,
     PasswordResetAnswerResponse,
@@ -543,6 +544,79 @@ async def change_password(
     logger.info(
         "Password changed for user %s (revoked %d refresh sessions)",
         user["username"],
+        revoked,
+    )
+
+
+@router.post(
+    "/change-username",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def change_username(
+    request: ChangeUsernameRequest,
+    user: UserRecord = Depends(get_current_user_record),
+    user_repo: AuthRepository = Depends(get_auth_repository),
+    refresh_repo=Depends(get_refresh_token_repository),
+) -> None:
+    """Change the caller's username after verifying the current password.
+
+    Steps are ordered so that a stolen access token cannot be used to
+    rename the account and lock the legitimate user out:
+
+      1. Verify the current password (400 on mismatch). This is the
+         critical defence: a token alone is not sufficient.
+      2. Reject a no-op change (422) to prevent confusion and to avoid
+         pointless session revocation.
+      3. Attempt the update. A duplicate username surfaces as 409.
+      4. Revoke every refresh session (OWASP ASVS 2.5.5): the user must
+         log in again with the new username on every device.
+
+    The current access token remains valid until it expires (≤15 min),
+    which is acceptable because JWTs are stateless and the exposure is
+    bounded; a blocklist would complicate every protected endpoint.
+    """
+    # 1. Proof of identity.
+    if not verify_password(request.current_password, user["password_hash"]):
+        logger.warning(
+            "Failed username change attempt for user %s",
+            user["username"],
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Current password is incorrect.",
+        )
+
+    # 2. No-op guard.
+    if request.new_username == user["username"]:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="New username must be different from the current one.",
+        )
+
+    # 3. Update the row.
+    try:
+        updated = await user_repo.update_username(
+            user["id"], request.new_username
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="That username is already taken.",
+        ) from exc
+
+    if not updated:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Account no longer exists.",
+        )
+
+    # 4. Revoke every refresh session so all devices must log in again.
+    revoked = await refresh_repo.revoke_all_for_user(user["id"])
+
+    logger.info(
+        "Username changed: %s -> %s (revoked %d sessions)",
+        user["username"],
+        request.new_username,
         revoked,
     )
 

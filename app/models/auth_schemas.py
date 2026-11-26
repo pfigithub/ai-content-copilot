@@ -204,3 +204,34 @@ class PasswordResetAdminListItem(BaseModel):
     attempts: int
     created_at: str
     expires_at: str
+
+class ChangeUsernameRequest(BaseModel):
+    """Body for /auth/change-username.
+
+    The current password is required as proof of identity, so that a
+    stolen access token cannot be used to rename the account and lock
+    the legitimate user out. The new_username is validated with the
+    same rules as registration.
+    """
+
+    new_username: str = Field(
+        ...,
+        min_length=3,
+        max_length=64,
+        description="New username (3-64 chars, alphanumeric and underscores).",
+    )
+    current_password: str = Field(..., min_length=1, max_length=128)
+
+    @field_validator("new_username", mode="before")
+    @classmethod
+    def strip_new_username(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("new_username")
+    @classmethod
+    def validate_username_charset(cls, value: str) -> str:
+        if not _USERNAME_RE.fullmatch(value):
+            raise ValueError(
+                "Username can only contain letters, numbers, and underscores."
+            )
+        return value

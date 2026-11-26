@@ -224,6 +224,33 @@ class AuthRepository:
             )
             return cursor.rowcount > 0
 
+    async def update_username(self, user_id: str, new_username: str) -> bool:
+        """Update a user's username.
+
+        Raises:
+            ValueError: when the username is empty, or when it collides
+                with an existing username (unique constraint violation).
+        Returns:
+            True if the row was updated, False if the user_id did not exist.
+        """
+        if not new_username or not new_username.strip():
+            raise ValueError("new_username cannot be empty.")
+
+        async with self.pool.connection() as connection:
+            try:
+                cursor = await connection.execute(
+                    "UPDATE users SET username = %s WHERE id = %s",
+                    (new_username, user_id),
+                )
+            except Exception as exc:
+                # psycopg raises UniqueViolation on duplicate username.
+                # Surface it as ValueError so callers can map to 409.
+                raise ValueError(
+                    f"Could not update username: {exc}"
+                ) from exc
+            return cursor.rowcount > 0
+
+
     async def update_user_status(self, user_id: str, status: str) -> bool:
         if status not in VALID_STATUSES:
             raise ValueError(f"Invalid status: {status}")

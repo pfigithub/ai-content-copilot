@@ -15,6 +15,7 @@ AUTH_ME = f"{API_BASE}/api/v1/auth/me"
 AUTH_LOGOUT = f"{API_BASE}/api/v1/auth/logout"
 AUTH_REFRESH = f"{API_BASE}/api/v1/auth/refresh"
 AUTH_CHANGE_PASSWORD = f"{API_BASE}/api/v1/auth/change-password"
+AUTH_CHANGE_USERNAME = f"{API_BASE}/api/v1/auth/change-username"
 
 # Password reset flow (security question + admin approval)
 AUTH_PASSWORD_RESET_INITIATE = (

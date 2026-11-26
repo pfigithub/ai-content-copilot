@@ -4,7 +4,10 @@ import streamlit as st
 
 from frontend.api_client import post, show_error
 from frontend.auth import logout
-from frontend.config import AUTH_CHANGE_PASSWORD
+from frontend.config import (
+    AUTH_CHANGE_PASSWORD,
+    AUTH_CHANGE_USERNAME,
+)
 
 
 def _render_account_info() -> None:
@@ -86,7 +89,76 @@ def _render_change_password_form() -> None:
     show_error(response)
 
 
+def _render_change_username_form() -> None:
+    st.markdown("#### 👤 Change Username")
+    st.caption(
+        "After changing your username, you will be logged out of all "
+        "devices. Use your new username with your existing password to "
+        "log back in."
+    )
+
+    with st.form("change_username_form"):
+        new_username = st.text_input(
+            "New username",
+            max_chars=64,
+            help="3-64 characters: letters, numbers, underscores.",
+        )
+        current = st.text_input(
+            "Current password",
+            type="password",
+            max_chars=128,
+            help="Required to confirm this change.",
+        )
+        submitted = st.form_submit_button(
+            "Change username", use_container_width=True
+        )
+
+    if not submitted:
+        return
+
+    if not new_username.strip():
+        st.error("New username is required.")
+        return
+
+    if not current:
+        st.error("Current password is required.")
+        return
+
+    response = post(
+        AUTH_CHANGE_USERNAME,
+        json={
+            "new_username": new_username.strip(),
+            "current_password": current,
+        },
+    )
+
+    if response.status_code == 204:
+        logout(
+            reason=(
+                "Username changed. Please log in with your new username "
+                "and existing password."
+            )
+        )
+        return
+
+    if response.status_code == 400:
+        st.error("Current password is incorrect.")
+        return
+
+    if response.status_code == 409:
+        st.error("That username is already taken.")
+        return
+
+    if response.status_code == 422:
+        detail = response.json().get("detail", "Invalid input.")
+        st.error(detail)
+        return
+
+    show_error(response)
+
 def render() -> None:
     _render_account_info()
+    st.divider()
+    _render_change_username_form()
     st.divider()
     _render_change_password_form()

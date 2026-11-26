@@ -113,6 +113,26 @@ class InMemoryAuthRepository:
             self._users[user_id]["password_hash"] = new_password_hash
             return True
 
+    async def update_username(self, user_id: str, new_username: str) -> bool:
+        """Update a user's username (case-sensitive uniqueness, like Postgres)."""
+        if not new_username or not new_username.strip():
+            raise ValueError("new_username cannot be empty.")
+
+        async with self._lock:
+            if user_id not in self._users:
+                return False
+            # Enforce uniqueness among all other users. Skipping the
+            # caller's own row allows case-only renames (e.g. "Alice"
+            # -> "ALICE") only if no other user has the target name.
+            for uid, other in self._users.items():
+                if uid != user_id and other["username"] == new_username:
+                    raise ValueError(
+                        f"Username '{new_username}' is already taken."
+                    )
+            self._users[user_id]["username"] = new_username
+            return True
+
+
     async def update_user_status(self, user_id: str, status: str) -> bool:
         if status not in VALID_STATUSES:
             raise ValueError(f"Invalid status: {status}")
