@@ -15,6 +15,9 @@ CategoryName = Literal[
 
 TaskName = Literal["summarize", "analyze", "ideas"]
 
+DocumentVisibility = Literal["shared", "private"]
+
+
 class ContentRequest(BaseModel):
     """Validate content supplied for analysis or document ingestion."""
     model_config = ConfigDict(extra="forbid")
@@ -68,6 +71,20 @@ class ContentRequest(BaseModel):
             raise ValueError("A custom source label can only be provided with text.")
         return self
 
+
+class DocumentIngestionRequest(ContentRequest):
+    """Validate text or URL content submitted for knowledge-base ingestion.
+
+    Defaults to 'private' (fail-safe) so documents are never accidentally
+    exposed to all users if the caller omits visibility.
+    """
+
+    visibility: DocumentVisibility = Field(
+        default="private",
+        description="Access scope: 'shared' (all approved users) or 'private' (owner only).",
+    )
+
+
 class NormalizedContent(BaseModel):
     content: str
     source_type: Literal["text", "url", "pdf"]
@@ -77,6 +94,8 @@ class NormalizedContent(BaseModel):
     source_language: str | None = None
     pages: list[dict] | None = None
     user_id: str | None = None
+    visibility: DocumentVisibility = "private"
+
 
 class RAGQueryRequest(BaseModel):
     """Validate a question and its retrieval limit for the RAG API."""
@@ -99,12 +118,15 @@ class RAGQueryRequest(BaseModel):
             raise ValueError("Question cannot contain only whitespace.")
         return value
 
+
 class DocumentIngestionResponse(BaseModel):
     """Describe the result of storing content in the vector database."""
     source_type: Literal["text", "url", "pdf"]
     source: str | None = None
+    visibility: DocumentVisibility = "private"
     chunks_created: int = Field(ge=1, description="Number of document chunks stored.")
     document_ids: list[str] = Field(min_length=1, description="IDs assigned to the stored document chunks.")
+
 
 class SummaryResult(BaseModel):
     title: str
@@ -112,11 +134,13 @@ class SummaryResult(BaseModel):
     importance: int = Field(ge=1, le=100)
     category: CategoryName
 
+
 class AnalysisResult(BaseModel):
     title: str
     analysis: str
     importance: int = Field(ge=1, le=100)
     category: CategoryName
+
 
 class IdeasResult(BaseModel):
     title: str
@@ -124,34 +148,56 @@ class IdeasResult(BaseModel):
     ideas: list[str] = Field(min_length=3, max_length=7)
     category: CategoryName
 
+
 class BaseContentResponse(BaseModel):
     input_type: Literal["text", "url", "pdf"]
     title: str
     category: CategoryName
 
+
 class SummaryContentResponse(BaseContentResponse):
     summary: str
     importance: int = Field(ge=1, le=100)
+
 
 class AnalysisContentResponse(BaseContentResponse):
     analysis: str
     importance: int = Field(ge=1, le=100)
 
+
 class IdeasContentResponse(BaseContentResponse):
     summary: str
     ideas: list[str] = Field(min_length=3, max_length=7)
 
+
 class ChatRequest(BaseModel):
     """The structure of a chat request coming from a user or client."""
     query: str = Field(
-        ..., description="The user's question or message.", 
+        ..., description="The user's question or message.",
         min_length=1, max_length=1000
     )
     user_id: str | None = Field(
-        default="anonymous", 
+        default="anonymous",
         description="Identifier for the user to maintain conversation history."
     )
 
+
+class ChatSource(BaseModel):
+    """Represent one source chunk retrieved from the internal knowledge base."""
+
+    source: str | None = None
+    source_type: str | None = None
+    chunk_index: int | None = None
+    chunk_count: int | None = None
+    score: float
+
+
 class ChatResponse(BaseModel):
-    """The structure of the response returned to the client."""
-    answer: str = Field(description="The final response from the AI Agent.")
+    """Return the assistant answer together with execution provenance."""
+
+    answer: str = Field(description="The final answer from the AI agent.")
+    internal_search_performed: bool = False
+    web_search_performed: bool = False
+    other_tools_performed: bool = False
+    internal_sources: list[ChatSource] = Field(default_factory=list)
+    current_datetime_tool_performed: bool = False

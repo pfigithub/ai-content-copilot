@@ -142,8 +142,8 @@ def render() -> None:
     # Auto-refresh the admin panel every 10 seconds so new pending
     # users and password reset requests appear without requiring a
     # browser refresh (which would lose the entire session).
-    if st_autorefresh is not None:
-        st_autorefresh(interval=10000, key="admin_panel_poll")
+    # if st_autorefresh is not None:
+        # st_autorefresh(interval=10000, key="admin_panel_poll")
 
     if st.button("🔄 Refresh now", key="admin_manual_refresh",
                  use_container_width=False):

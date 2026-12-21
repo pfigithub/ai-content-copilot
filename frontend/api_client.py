@@ -1,14 +1,4 @@
-"""Centralised HTTP client with automatic token refresh.
-
-Every API call MUST route through `request()` so that:
-
-1. A 401 from the backend triggers one refresh attempt and one retry
-   of the original request with the new access token.
-2. If refresh fails (expired, revoked, reuse detected), the user is
-   logged out exactly once — no duplicate "session expired" toasts.
-3. All HTTP lives in one place, so changing the refresh strategy later
-   requires no changes to the individual components.
-"""
+"""Centralised HTTP client with automatic token refresh."""
 
 from typing import Any
 
@@ -18,25 +8,42 @@ import streamlit as st
 from frontend.config import AUTH_REFRESH, REQUEST_TIMEOUT
 
 
+class _FailedResponse:
+    """Synthetic response used when the network call itself failed.
+
+    Why a class instance instead of a closure: Python discards the
+    `except ... as exc` variable at the end of the except block, so a
+    closure over `exc` would raise NameError. Passing the message
+    explicitly through `__init__` sidesteps that.
+
+    Exposes `.ok`, `.status_code`, `.text`, and `.json()` so that all
+    callers that only inspect those attributes behave consistently
+    with real requests.Response objects.
+    """
+
+    ok = False
+    status_code = 0
+
+    def __init__(self, message: str) -> None:
+        self.text = message
+        self._message = message
+
+    def json(self) -> dict:
+        return {"detail": self._message}
+
+
 def _auth_headers() -> dict[str, str]:
     token = st.session_state.get("access_token")
     return {"Authorization": f"Bearer {token}"} if token else {}
 
 
 def _trigger_logout(reason: str) -> None:
-    """Import lazily to avoid a circular import with `frontend.auth`."""
     from frontend.auth import logout
 
     logout(reason=reason)
 
 
 def _try_refresh() -> bool:
-    """Exchange the current refresh token for a new pair.
-
-    Returns True on success and updates session_state. Returns False on
-    any failure (missing token, network error, 4xx). Failures are silent
-    — the caller decides whether to force a logout.
-    """
     refresh_token = st.session_state.get("refresh_token")
     if not refresh_token:
         return False
@@ -68,7 +75,13 @@ def show_error(response: requests.Response) -> None:
     except ValueError:
         detail = response.text
 
-    if response.status_code == 400:
+    if response.status_code == 0:
+        # Network failure (connect refused, read timeout, DNS error).
+        st.error(
+            f"Connection error: {detail}. "
+            "The server may be slow or unreachable. Please try again."
+        )
+    elif response.status_code == 400:
         st.error(f"Invalid request: {detail}")
     elif response.status_code == 403:
         st.error(f"Access denied: {detail}")
@@ -90,46 +103,34 @@ def _raw_request(
     extra_headers: dict[str, str],
     **kwargs: Any,
 ) -> requests.Response:
-    """Execute a single HTTP request with the current access token."""
+    """Execute a single HTTP request with the current access token.
+
+    `timeout` may be overridden per-call (e.g. chat uses a longer read
+    timeout because Ollama can take minutes). Otherwise the default
+    REQUEST_TIMEOUT applies.
+    """
     headers = dict(extra_headers)
     headers.update(_auth_headers())
-    return requests.request(
-        method, url, headers=headers, timeout=REQUEST_TIMEOUT, **kwargs
-    )
+    kwargs.setdefault("timeout", REQUEST_TIMEOUT)
+    return requests.request(method, url, headers=headers, **kwargs)
 
 
 def request(method: str, url: str, **kwargs: Any) -> requests.Response:
     """Authenticated request with one-shot auto-refresh on 401."""
-    # Pop headers once; reuse for the retry so callers keep their
-    # Content-Type etc. `kwargs` is consumed by the call itself.
     extra_headers = dict(kwargs.pop("headers", {}))
 
     try:
         response = _raw_request(method, url, extra_headers, **kwargs)
     except requests.RequestException as exc:
-        st.error(f"Connection error: {exc}")
+        return _FailedResponse(str(exc))
 
-        class _FailedResponse:
-            ok = False
-            status_code = 0
-            text = str(exc)
-
-            @staticmethod
-            def json():
-                return {"detail": str(exc)}
-
-        return _FailedResponse()  # type: ignore[return-value]
-
-    # Expired access token? Try one refresh, then retry once.
     if response.status_code == 401 and st.session_state.get("refresh_token"):
         if _try_refresh():
             try:
                 response = _raw_request(method, url, extra_headers, **kwargs)
             except requests.RequestException as exc:
-                st.error(f"Connection error: {exc}")
-                return response  # return the original 401 as-is
+                return _FailedResponse(str(exc))
 
-    # Still 401 → the user must log in again.
     if response.status_code == 401 and st.session_state.get("access_token"):
         _trigger_logout("Your session has expired. Please log in again.")
 

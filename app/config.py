@@ -1,4 +1,5 @@
 import re
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -19,6 +20,9 @@ class Settings(BaseSettings):
     qdrant_collection: str = "content_copilot"
 
     gemini_api_key: str | None = None
+    gemini_model: str = "gemini-3.5-flash"
+
+    app_timezone: str = "UTC"
 
     # Maps SHA-256 API-key digests to server-controlled user IDs.
     # Retained as a legacy fallback while JWT auth is being rolled out.
@@ -109,6 +113,19 @@ class Settings(BaseSettings):
         if value and len(value) < 8:
             raise ValueError(
                 "FIRST_SUPERUSER_PASSWORD must be at least 8 characters when provided."
+            )
+        return value
+    
+    
+    @field_validator("app_timezone")
+    @classmethod
+    def validate_app_timezone(cls, value: str) -> str:
+        """Validate the configured IANA timezone."""
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError(
+                f"Invalid IANA timezone: {value}"
             )
         return value
 

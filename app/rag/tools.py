@@ -1,109 +1,337 @@
-import logging
-import json
-from langchain_core.tools import tool
-from langchain_core.runnables import RunnableConfig
-from langchain_community.tools import DuckDuckGoSearchRun
 
-from app.retrieval.retriever import ContentRetriever
+"""Tools used by the document-aware chat agent."""
+
+import asyncio
+import json
+import logging
+from collections.abc import Sequence
+
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from app.config import settings
+
+from ddgs import DDGS
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.tools import BaseTool, tool
+from langgraph.prebuilt import ToolRuntime
+
 from app.rag.evidence_sufficiency import EvidenceSufficiencyEvaluator
-from app.rag.research_query_planner import ResearchQueryPlanner
 from app.rag.query_contextualizer import QueryContextualizer
 from app.rag.rag_chain import RAGChain
+from app.rag.research_query_planner import ResearchQueryPlanner
+from app.retrieval.retriever import ContentRetriever
+
 
 logger = logging.getLogger(__name__)
 
-@tool
-async def search_internal_documents(query: str, config: RunnableConfig) -> str:
-    """
-    Search the internal database (Qdrant) for documents, PDFs, and personal knowledge base.
-    USE THIS TOOL ONLY WHEN the user asks about specific facts, uploaded files, or personal knowledge.
-    """
-    try:
-        user_id = config.get("configurable", {}).get("user_id")
-        k = config.get("configurable", {}).get("k", 8)
-        score_threshold = config.get("configurable", {}).get("score_threshold")
-        chat_history = config.get("configurable", {}).get("chat_history", [])
-        
-        # 1. Instantiate the integrated RAG pipeline components
-        retriever = ContentRetriever()
-        evaluator = EvidenceSufficiencyEvaluator()
-        planner = ResearchQueryPlanner()
-        contextualizer = QueryContextualizer()
-        rag_chain = RAGChain(retriever=retriever)
-        
-        # 2. Contextualize the query based on chat history
-        try:
-            standalone_query = await contextualizer.contextualize(question=query, history=chat_history)
-        except Exception as e:
-            logger.warning(f"Contextualization failed: {e}. Falling back to raw query.")
-            standalone_query = query
-            
-        # 3. Initial Retrieval (Tenant-isolated)
-        results = await retriever.retrieve(query=standalone_query, k=k, score_threshold=score_threshold, user_id=user_id)
-        
-        if not results:
-            return "Insufficient evidence found in the documents to definitively answer this question."
-            
-        # 4. Evaluator & Planner Loop
-        try:
-            assessment = await evaluator.evaluate(question=standalone_query, results=results)
-            
-            if not assessment.sufficient:
-                logger.info("Initial evidence insufficient. Attempting alternative query...")
-                alt_query = await planner.create_alternative_query(question=standalone_query, attempted_query=standalone_query)
-                
-                if alt_query and alt_query.strip().casefold() != standalone_query.strip().casefold():
-                    alt_results = await retriever.retrieve(query=alt_query, k=k, score_threshold=score_threshold, user_id=user_id)
-                    
-                    if alt_results:
-                        alt_assessment = await evaluator.evaluate(question=standalone_query, results=alt_results)
-                        if alt_assessment.sufficient:
-                            # Replace with the better alternative results
-                            results = alt_results
-                        else:
-                            return "Insufficient evidence found in the documents to definitively answer this question."
-                    else:
-                        return "Insufficient evidence found in the documents to definitively answer this question."
-                else:
-                    return "Insufficient evidence found in the documents to definitively answer this question."
-        except Exception as e:
-            logger.error(f"RAG Evaluator/Planner encountered an error: {e}. Failing closed to prevent hallucination.")
-            return "Unable to verify evidence sufficiency due to an internal evaluation error."
-            
-        # 5. Generate Grounded Answer via RAGChain (to get structured sources)
-        final_rag_response = await rag_chain.answer_from_results(
-            query=standalone_query, 
-            results=results, 
-            history=chat_history
+DOCUMENT_RETRIEVAL_TIMEOUT_SECONDS = 10.0
+WEB_SEARCH_TIMEOUT_SECONDS = 10.0
+DEFAULT_RETRIEVAL_K = 8
+MAX_RETRIEVAL_K = 20
+
+
+def _get_prior_conversation_history(
+    messages: Sequence[BaseMessage],
+) -> list[BaseMessage]:
+    """Return conversational messages before the latest user message."""
+    latest_user_index = next(
+        (
+            index
+            for index in range(len(messages) - 1, -1, -1)
+            if isinstance(messages[index], HumanMessage)
+        ),
+        None,
+    )
+
+    if latest_user_index is None:
+        return []
+
+    prior_messages = messages[:latest_user_index]
+
+    return [
+        message
+        for message in prior_messages
+        if isinstance(message, (HumanMessage, AIMessage))
+        and not (
+            isinstance(message, AIMessage)
+            and message.tool_calls
         )
-        
-        # 6. Format the output so the Agent sees both the grounded answer and the structured sources
-        # We inject the JSON string of sources so the graph can parse it later if needed.
-        sources_data = [src.model_dump() for src in final_rag_response.sources]
-        sources_json = json.dumps(sources_data, ensure_ascii=False)
-        
-        formatted_response = (
-            f"ANSWER:\n{final_rag_response.answer}\n\n"
+    ]
+
+
+async def _run_internal_document_search(
+    query: str,
+    runtime: ToolRuntime,
+    retriever: ContentRetriever,
+) -> str:
+    """Run tenant-isolated document retrieval using the current graph runtime."""
+    if not query or not query.strip():
+        return "The document search query cannot be empty."
+
+    configurable = runtime.config.get("configurable") or {}
+    user_id = configurable.get("user_id")
+
+    if not isinstance(user_id, str) or not user_id.strip():
+        logger.error(
+            "Internal document search was rejected because user context is missing."
+        )
+        return (
+            "Internal document search is unavailable because the "
+            "authenticated user context is missing."
+        )
+
+    raw_k = configurable.get("k", DEFAULT_RETRIEVAL_K)
+    if (
+        isinstance(raw_k, bool)
+        or not isinstance(raw_k, int)
+        or raw_k < 1
+    ):
+        k = DEFAULT_RETRIEVAL_K
+    else:
+        k = min(raw_k, MAX_RETRIEVAL_K)
+
+    raw_threshold = configurable.get("score_threshold")
+    score_threshold = (
+        float(raw_threshold)
+        if isinstance(raw_threshold, (int, float))
+        and not isinstance(raw_threshold, bool)
+        else None
+    )
+
+    messages = runtime.state.get("messages", [])
+    chat_history = _get_prior_conversation_history(messages)
+
+    contextualizer = QueryContextualizer()
+
+    try:
+        standalone_query = await contextualizer.contextualize(
+            question=query.strip(),
+            history=chat_history,
+        )
+        standalone_query = standalone_query.strip() or query.strip()
+    except Exception as exc:
+        logger.warning(
+            "Query contextualization failed (%s); using the original query.",
+            type(exc).__name__,
+        )
+        standalone_query = query.strip()
+
+    evaluator = EvidenceSufficiencyEvaluator()
+    planner = ResearchQueryPlanner()
+    rag_chain = RAGChain(retriever=retriever)
+
+    async def retrieve(candidate_query: str):
+        """Retrieve documents within the configured time limit."""
+        return await asyncio.wait_for(
+            retriever.retrieve(
+                query=candidate_query,
+                k=k,
+                score_threshold=score_threshold,
+                user_id=user_id,
+            ),
+            timeout=DOCUMENT_RETRIEVAL_TIMEOUT_SECONDS,
+        )
+
+    try:
+        results = await retrieve(standalone_query)
+
+        if not results:
+            return (
+                "Insufficient evidence found in the documents "
+                "to definitively answer this question."
+            )
+
+        assessment = await evaluator.evaluate(
+            question=standalone_query,
+            results=results,
+        )
+
+        if not assessment.sufficient:
+            logger.info(
+                "Initial evidence was insufficient; attempting alternative retrieval."
+            )
+
+            alternative_query = await planner.create_alternative_query(
+                question=standalone_query,
+                attempted_query=standalone_query,
+            )
+
+            if (
+                not alternative_query
+                or alternative_query.strip().casefold()
+                == standalone_query.casefold()
+            ):
+                return (
+                    "Insufficient evidence found in the documents "
+                    "to definitively answer this question."
+                )
+
+            alternative_results = await retrieve(alternative_query.strip())
+
+            if not alternative_results:
+                return (
+                    "Insufficient evidence found in the documents "
+                    "to definitively answer this question."
+                )
+
+            alternative_assessment = await evaluator.evaluate(
+                question=standalone_query,
+                results=alternative_results,
+            )
+
+            if not alternative_assessment.sufficient:
+                return (
+                    "Insufficient evidence found in the documents "
+                    "to definitively answer this question."
+                )
+
+            results = alternative_results
+
+        rag_response = await rag_chain.answer_from_results(
+            query=standalone_query,
+            results=results,
+            history=chat_history,
+        )
+
+        sources_json = json.dumps(
+            [
+                source.model_dump()
+                for source in rag_response.sources
+            ],
+            ensure_ascii=False,
+        )
+
+        return (
+            f"ANSWER:\n{rag_response.answer}\n\n"
             f"--- INTERNAL SOURCES DATA ---\n{sources_json}"
         )
-            
-        return formatted_response
-        
-    except Exception as e:
-        logger.error(f"Internal search critical error: {e}")
-        return "The internal database is currently unavailable or an unexpected error occurred."
+
+    except asyncio.TimeoutError:
+        logger.warning("Internal document retrieval timed out.")
+        return (
+            "Document retrieval timed out. "
+            "Please try the question again."
+        )
+
+    except Exception:
+        logger.exception("Internal document search failed.")
+        return (
+            "The internal document search could not be completed. "
+            "Please try again."
+        )
+
+
+def create_internal_document_search_tool(
+    retriever: ContentRetriever,
+) -> BaseTool:
+    """Create a tenant-aware document-search tool using a shared retriever."""
+
+    @tool
+    async def search_internal_documents(
+        query: str,
+        runtime: ToolRuntime,
+    ) -> str:
+        """Search the user's indexed documents for specific facts and evidence."""
+        return await _run_internal_document_search(
+            query=query,
+            runtime=runtime,
+            retriever=retriever,
+        )
+
+    return search_internal_documents
+
+
+
+def _search_web_sync(query: str) -> str:
+    """Execute a synchronous web search with a bounded HTTP timeout."""
+
+    with DDGS(timeout=10) as search:
+        results = search.text(
+            query=query,
+            region="wt-wt",
+            safesearch="moderate",
+            max_results=5,
+            backend="auto",
+        )
+
+    if not results:
+        return "The web search returned no results."
+
+    formatted_results = []
+
+    for item in results:
+        formatted_results.append(
+            "\n".join(
+                [
+                    f"Title: {item.get('title', 'Unknown')}",
+                    f"URL: {item.get('href', 'Unavailable')}",
+                    f"Snippet: {item.get('body', '')}",
+                ]
+            )
+        )
+
+    return "\n\n".join(formatted_results)
+
 
 @tool
-def search_web(query: str) -> str:
-    """
-    Search the internet for current events, weather, news, or general knowledge.
-    USE THIS TOOL ONLY WHEN you need up-to-date real-world information.
-    """
+async def search_web(query: str) -> str:
+    """Search the web for current and time-sensitive information."""
+
+    if not query or not query.strip():
+        return "The web search query cannot be empty."
+
     try:
-        search = DuckDuckGoSearchRun()
-        result = search.invoke(query)
-        if not result or result.strip() == "":
-            return "Web search returned no results."
-        return result
-    except Exception as e:
-        return f"Web search failed due to an error: {str(e)}"
+        return await asyncio.to_thread(
+            _search_web_sync,
+            query.strip(),
+        )
+
+    except Exception as exc:
+        logger.warning(
+            "Web search failed (%s).",
+            type(exc).__name__,
+        )
+        return (
+            "The web search is temporarily unavailable. "
+            "Do not present time-sensitive information as verified."
+        )
+
+
+
+def _build_datetime_context(now: datetime) -> dict:
+    """Build current and next-day local date information."""
+    tomorrow_date = now.date() + timedelta(days=1)
+
+    tomorrow = datetime.combine(
+        tomorrow_date,
+        now.timetz().replace(tzinfo=None),
+        tzinfo=now.tzinfo,
+    )
+
+    return {
+        "timezone": str(now.tzinfo),
+        "current_datetime": now.isoformat(timespec="seconds"),
+        "today_date": now.date().isoformat(),
+        "today_weekday": now.strftime("%A"),
+        "tomorrow_date": tomorrow.date().isoformat(),
+        "tomorrow_weekday": tomorrow.strftime("%A"),
+        "tomorrow_same_local_time": tomorrow.isoformat(
+            timespec="seconds"
+        ),
+    }
+
+
+@tool
+def get_current_datetime() -> str:
+    """Get the actual current date, time, weekday and tomorrow's local time.
+
+    Use this tool whenever the user asks about current time,
+    today's date, tomorrow, yesterday, weekdays or relative dates.
+    """
+    now = datetime.now(ZoneInfo(settings.app_timezone))
+
+    return json.dumps(
+        _build_datetime_context(now),
+        ensure_ascii=False,
+    )

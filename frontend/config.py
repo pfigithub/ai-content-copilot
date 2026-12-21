@@ -42,6 +42,7 @@ CHAT_URL = f"{API_BASE}/api/v1/chat/"
 CONTENT_ANALYZE = f"{API_BASE}/api/v1/content/analyze-content"
 CONTENT_PDF = f"{API_BASE}/api/v1/content/analyze-pdf"
 INGEST_PDF = f"{API_BASE}/api/v1/documents/ingest-pdf"
+INGEST_CONTENT = f"{API_BASE}/api/v1/documents/ingest"
 
 # (connect, read) timeout. Read is long because chat can wait on Ollama.
 REQUEST_TIMEOUT = (5, 120)
