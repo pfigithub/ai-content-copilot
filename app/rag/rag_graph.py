@@ -307,7 +307,7 @@ class RAGGraph:
             try:
                 memory_store = UserMemoryStore(self.store)
                 preferences = await memory_store.get_preferences(user_id)
-                
+
                 if preferences:
                     preferences_text = (
                         "\n\n<user_preferences>\n"
@@ -319,7 +319,7 @@ class RAGGraph:
                         for preference in preferences
                     )
                     preferences_text += "\n</user_preferences>"
-                    
+
             except Exception as exc:
                 logger.warning(
                     "Unable to load user preferences (%s).",

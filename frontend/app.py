@@ -1,28 +1,20 @@
-"""Streamlit entry point.
-
-This file ONLY wires things together; all logic lives in sibling modules.
-Keeping the entry point thin makes it easy to reason about what runs
-when and in what order.
-"""
+"""Streamlit entry point for AI Content Copilot."""
 
 import sys
+import uuid
 from pathlib import Path
 
-# Make `import frontend.*` work regardless of how Streamlit is invoked.
-# Streamlit runs this file with CWD = /app inside Docker, but the import
-# behaviour is not guaranteed across versions, so we add the project
-# root explicitly. This is a deliberate, minimal bootstrap.
-_root = Path(__file__).resolve().parent.parent
-if str(_root) not in sys.path:
-    sys.path.insert(0, str(_root))
+# Ensure project-root imports work across local and Docker execution.
+_ROOT = Path(__file__).resolve().parent.parent
 
-import uuid
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
 
 import streamlit as st
 
 from frontend import styles
 from frontend.auth import is_admin, logout, render_gate
-from frontend.components import admin, chat, content, profile
+from frontend.components import admin, chat, content, knowledge, profile
 
 
 st.set_page_config(
@@ -32,19 +24,20 @@ st.set_page_config(
 )
 
 styles.apply()
-render_gate()  # blocks execution until the user is authenticated
-
-
-# ------------------------------------------------------------------ #
-# Sidebar: identity, logout, chat session                            #
-# ------------------------------------------------------------------ #
+render_gate()
 
 user = st.session_state.get("user") or {}
-role_label = "🛡️ Admin" if is_admin() else "👤 User"
 
 with st.sidebar:
-    st.markdown(f"### 👋 Welcome, **{user.get('username', 'user')}**")
-    st.caption(f"{role_label} · status: `{user.get('status', 'unknown')}`")
+    role_label = "🛡️ Admin" if is_admin() else "👤 User"
+
+    st.markdown(
+        f"### 👋 Welcome, **{user.get('username', 'user')}**"
+    )
+
+    st.caption(
+        f"{role_label} · status: `{user.get('status', 'unknown')}`"
+    )
 
     if st.button("🚪 Log out", use_container_width=True):
         logout()
@@ -52,7 +45,8 @@ with st.sidebar:
     st.divider()
 
     st.markdown("### 💬 Chat Session")
-    if st.session_state.get("session_id") is None:
+
+    if not st.session_state.get("session_id"):
         st.session_state.session_id = f"chat_{uuid.uuid4().hex[:12]}"
 
     st.text_input(
@@ -74,26 +68,27 @@ with st.sidebar:
     )
 
 
-# ------------------------------------------------------------------ #
-# Main tabs                                                          #
-# ------------------------------------------------------------------ #
+tab_specs = [
+    ("💬 Chat", chat.render),
+]
 
-tab_titles = ["💬 Chat", "📝 Summarize", "🔍 Analyze", "💡 Ideas", " 👤 Profile",]
 if is_admin():
-    tab_titles.append("🛡️ Admin")
+    tab_specs.append(("📚 Knowledge Base", knowledge.render))
 
-tabs = st.tabs(tab_titles)
+tab_specs.extend(
+    [
+        ("📝 Summarize", lambda: content.render("summarize")),
+        ("🔍 Analyze", lambda: content.render("analyze")),
+        ("💡 Ideas", lambda: content.render("ideas")),
+        ("👤 Profile", profile.render),
+    ]
+)
 
-with tabs[0]:
-    chat.render()
-with tabs[1]:
-    content.render("summarize")
-with tabs[2]:
-    content.render("analyze")
-with tabs[3]:
-    content.render("ideas")
-with tabs[4]:
-    profile.render()
 if is_admin():
-    with tabs[5]:
-        admin.render()
+    tab_specs.append(("🛡️ Admin", admin.render))
+
+tabs = st.tabs([title for title, _ in tab_specs])
+
+for tab, (_, render_fn) in zip(tabs, tab_specs):
+    with tab:
+        render_fn()

@@ -1,5 +1,3 @@
-
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -17,20 +15,55 @@ def make_document(
     user_id: str = "tenant-a",
     source_id: str = "source-123",
     chunk_index: int = 1,
+    visibility: str = "private",
+    content: str = "Test content.",
 ) -> Document:
-    """Create a document with the metadata required by tenant isolation."""
+    """Create a document with the metadata required by visibility-aware isolation."""
 
     return Document(
-        page_content="Test content.",
+        page_content=content,
         metadata={
+            "owner_user_id": user_id,
             "user_id": user_id,
+            "visibility": visibility,
             "source_id": source_id,
-            "source": "test.txt",
+            "source": f"{source_id}.txt",
             "source_type": "text",
             "chunk_index": chunk_index,
             "chunk_count": 1,
         },
     )
+
+
+def _matches_qdrant_filter(document: Document, qdrant_filter: Filter) -> bool:
+    """Evaluate a Qdrant Filter (must / should / FieldCondition) against a Document."""
+    payload = {"metadata": document.metadata}
+
+    def eval_condition(condition) -> bool:
+        if isinstance(condition, Filter):
+            return _matches_qdrant_filter(document, condition)
+        if isinstance(condition, FieldCondition):
+            parts = condition.key.split(".")
+            current = payload
+            for part in parts:
+                if not isinstance(current, dict) or part not in current:
+                    return False
+                current = current[part]
+            if condition.match is not None:
+                return current == condition.match.value
+            if condition.range is not None and condition.range.gt is not None:
+                return isinstance(current, (int, float)) and current > condition.range.gt
+        return False
+
+    if qdrant_filter.must:
+        if not all(eval_condition(c) for c in qdrant_filter.must):
+            return False
+
+    if qdrant_filter.should:
+        if not any(eval_condition(c) for c in qdrant_filter.should):
+            return False
+
+    return True
 
 
 def patch_qdrant_dependencies(monkeypatch):
@@ -69,7 +102,7 @@ def patch_qdrant_dependencies(monkeypatch):
 
 
 def test_qdrant_store_adds_tenant_owned_documents(monkeypatch):
-    """Store documents only when their metadata matches the tenant."""
+    """Store documents when owner_user_id, user_id, and visibility are valid."""
 
     captured = patch_qdrant_dependencies(monkeypatch)
 
@@ -85,7 +118,7 @@ def test_qdrant_store_adds_tenant_owned_documents(monkeypatch):
     )
 
     store = QdrantStore()
-    documents = [make_document()]
+    documents = [make_document(visibility="shared")]
 
     ids = store.add_documents(
         documents,
@@ -101,7 +134,7 @@ def test_qdrant_store_adds_tenant_owned_documents(monkeypatch):
 def test_qdrant_store_rejects_document_owned_by_another_tenant(
     monkeypatch,
 ):
-    """A tenant must not insert a document carrying another tenant ID."""
+    """A tenant must not insert a document carrying another owner ID."""
 
     patch_qdrant_dependencies(monkeypatch)
 
@@ -112,6 +145,22 @@ def test_qdrant_store_rejects_document_owned_by_another_tenant(
             [make_document(user_id="tenant-b")],
             user_id="tenant-a",
         )
+
+
+def test_qdrant_store_rejects_invalid_or_missing_visibility(monkeypatch):
+    """Every stored chunk must explicitly declare 'shared' or 'private'."""
+
+    patch_qdrant_dependencies(monkeypatch)
+    store = QdrantStore()
+
+    missing_vis = make_document()
+    missing_vis.metadata.pop("visibility")
+    with pytest.raises(ValueError, match="visibility"):
+        store.add_documents([missing_vis], user_id="tenant-a")
+
+    bad_vis = make_document(visibility="public")
+    with pytest.raises(ValueError, match="visibility"):
+        store.add_documents([bad_vis], user_id="tenant-a")
 
 
 def test_qdrant_store_rejects_missing_source_id(monkeypatch):
@@ -133,7 +182,7 @@ def test_qdrant_store_rejects_missing_source_id(monkeypatch):
 def test_qdrant_store_deletes_only_tenant_owned_trailing_chunks(
     monkeypatch,
 ):
-    """Stale-chunk cleanup must include the tenant ownership filter."""
+    """Stale-chunk cleanup must include the owner_user_id filter."""
 
     captured = patch_qdrant_dependencies(monkeypatch)
     store = QdrantStore(collection_name="test_collection")
@@ -150,7 +199,7 @@ def test_qdrant_store_deletes_only_tenant_owned_trailing_chunks(
     assert deletion["wait"] is True
     assert len(conditions) == 3
 
-    assert conditions[0].key == "metadata.user_id"
+    assert conditions[0].key == "metadata.owner_user_id"
     assert conditions[0].match.value == "tenant-a"
 
     assert conditions[1].key == "metadata.source_id"
@@ -161,13 +210,15 @@ def test_qdrant_store_deletes_only_tenant_owned_trailing_chunks(
 
 
 @pytest.mark.anyio
-async def test_qdrant_store_filters_retrieval_by_tenant(monkeypatch):
-    """Search results must be restricted to the requested tenant."""
+async def test_qdrant_store_filters_retrieval_by_shared_or_owned_private(
+    monkeypatch,
+):
+    """Search filter must allow shared documents and the caller's own private docs."""
 
     patch_qdrant_dependencies(monkeypatch)
 
     expected_results = [
-        (make_document(), 0.62)
+        (make_document(visibility="shared"), 0.81)
     ]
 
     vector_store = MagicMock()
@@ -183,9 +234,7 @@ async def test_qdrant_store_filters_retrieval_by_tenant(monkeypatch):
         vector_store_factory,
     )
 
-    store = QdrantStore(
-        collection_name="test_collection"
-    )
+    store = QdrantStore(collection_name="test_collection")
 
     results = await store.similarity_search_with_score(
         query="A test retrieval query.",
@@ -197,11 +246,23 @@ async def test_qdrant_store_filters_retrieval_by_tenant(monkeypatch):
     assert results == expected_results
 
     expected_filter = Filter(
-        must=[
+        should=[
             FieldCondition(
-                key="metadata.user_id",
-                match=MatchValue(value="tenant-a"),
-            )
+                key="metadata.visibility",
+                match=MatchValue(value="shared"),
+            ),
+            Filter(
+                must=[
+                    FieldCondition(
+                        key="metadata.visibility",
+                        match=MatchValue(value="private"),
+                    ),
+                    FieldCondition(
+                        key="metadata.owner_user_id",
+                        match=MatchValue(value="tenant-a"),
+                    ),
+                ]
+            ),
         ]
     )
 
@@ -211,6 +272,92 @@ async def test_qdrant_store_filters_retrieval_by_tenant(monkeypatch):
         score_threshold=0.4,
         filter=expected_filter,
     )
+
+
+@pytest.mark.anyio
+async def test_multi_user_shared_access_and_private_isolation(monkeypatch):
+    """Verify actual filter evaluation across admin, user-a, user-b, and legacy docs."""
+
+    patch_qdrant_dependencies(monkeypatch)
+
+    corpus = [
+        make_document(
+            user_id="admin-1",
+            source_id="admin-shared-guide",
+            visibility="shared",
+            content="Shared company policy.",
+        ),
+        make_document(
+            user_id="admin-1",
+            source_id="admin-private-notes",
+            visibility="private",
+            content="Admin confidential notes.",
+        ),
+        make_document(
+            user_id="user-a",
+            source_id="user-a-private-doc",
+            visibility="private",
+            content="User A private journal.",
+        ),
+        make_document(
+            user_id="user-b",
+            source_id="user-b-private-doc",
+            visibility="private",
+            content="User B private journal.",
+        ),
+        Document(
+            page_content="Legacy document without visibility metadata.",
+            metadata={
+                "owner_user_id": "admin-1",
+                "user_id": "admin-1",
+                "source_id": "legacy-unscoped",
+                "chunk_index": 1,
+            },
+        ),
+    ]
+
+    class FilteringVectorStore:
+        async def asimilarity_search_with_score(
+            self, query, k=4, score_threshold=None, filter=None
+        ):
+            assert filter is not None
+            return [
+                (doc, 0.9)
+                for doc in corpus
+                if _matches_qdrant_filter(doc, filter)
+            ][:k]
+
+    vector_store_factory = MagicMock()
+    vector_store_factory.from_existing_collection.return_value = (
+        FilteringVectorStore()
+    )
+
+    monkeypatch.setattr(
+        "app.retrieval.qdrant_store.QdrantVectorStore",
+        vector_store_factory,
+    )
+
+    store = QdrantStore(collection_name="isolation_test")
+
+    admin_docs = await store.similarity_search_with_score(
+        query="policy and notes", k=10, user_id="admin-1"
+    )
+    user_a_docs = await store.similarity_search_with_score(
+        query="policy and notes", k=10, user_id="user-a"
+    )
+    user_b_docs = await store.similarity_search_with_score(
+        query="policy and notes", k=10, user_id="user-b"
+    )
+
+    admin_sources = {doc.metadata["source_id"] for doc, _ in admin_docs}
+    user_a_sources = {doc.metadata["source_id"] for doc, _ in user_a_docs}
+    user_b_sources = {doc.metadata["source_id"] for doc, _ in user_b_docs}
+
+    assert admin_sources == {"admin-shared-guide", "admin-private-notes"}
+    assert user_a_sources == {"admin-shared-guide", "user-a-private-doc"}
+    assert user_b_sources == {"admin-shared-guide", "user-b-private-doc"}
+    assert "legacy-unscoped" not in admin_sources
+    assert "legacy-unscoped" not in user_a_sources
 
 
 @pytest.mark.anyio

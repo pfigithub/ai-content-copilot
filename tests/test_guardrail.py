@@ -4,6 +4,7 @@ import hashlib
 import pytest
 from fastapi.testclient import TestClient
 
+from app.auth.security import create_access_token
 from app.config import settings
 from app.main import app
 from app.services.guardrail_service import (
@@ -16,6 +17,7 @@ from app.services.guardrail_service import (
 
 TEST_TOKEN = "guardrail-test-token"
 TEST_USER_ID = "guardrail_test_user"
+TEST_JWT_SECRET = "guardrail-test-jwt-secret-0123456789abcdef"
 
 
 def configure_auth(
@@ -130,8 +132,7 @@ def test_api_ingest_security_block(
             reason="Blocked by test guardrail"
         )
 
-    headers = configure_auth(monkeypatch)
-
+    monkeypatch.setattr(settings, "jwt_secret", TEST_JWT_SECRET)
     monkeypatch.setattr(
         IngestionGuardrail,
         "verify_safe_document",
@@ -139,13 +140,24 @@ def test_api_ingest_security_block(
     )
 
     with TestClient(app) as client:
+        admin = asyncio.run(
+            client.app.state.auth_repository.create_user(
+                username="guardrail_admin",
+                email="guardrail_admin@example.com",
+                password_hash="not-used-for-jwt-test",
+                role="admin",
+                status="active",
+            )
+        )
+        token = create_access_token(user_id=admin["id"], role=admin["role"])
+
         response = client.post(
             "/api/v1/documents/ingest",
             json={
                 "text": "Malicious payload",
                 "source": "hacker.txt",
             },
-            headers=headers,
+            headers={"Authorization": f"Bearer {token}"},
         )
 
     assert response.status_code == 400

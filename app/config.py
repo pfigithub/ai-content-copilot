@@ -115,8 +115,8 @@ class Settings(BaseSettings):
                 "FIRST_SUPERUSER_PASSWORD must be at least 8 characters when provided."
             )
         return value
-    
-    
+
+
     @field_validator("app_timezone")
     @classmethod
     def validate_app_timezone(cls, value: str) -> str:

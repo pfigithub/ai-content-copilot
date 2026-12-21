@@ -267,7 +267,7 @@ def _send_message(prompt: str) -> None:
 
     with st.chat_message("user"):
         st.markdown(cleaned_prompt)
-    
+
     # Append a placeholder FIRST so the answer is persisted no matter
     # what happens to the spinner / context managers below.
     placeholder_id = uuid4().hex

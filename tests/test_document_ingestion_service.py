@@ -1,4 +1,3 @@
-
 import asyncio
 
 import pytest
@@ -11,7 +10,7 @@ from app.services.document_ingestion_service import (
 
 
 class FakeStore:
-    """Simulate tenant-scoped vector storage and stale-chunk cleanup."""
+    """Simulate owner- and visibility-scoped vector storage and cleanup."""
 
     def __init__(self):
         self.documents_by_id: dict[str, Document] = {}
@@ -27,7 +26,7 @@ class FakeStore:
         *,
         user_id: str,
     ) -> list[str]:
-        """Reject cross-tenant writes and simulate deterministic upserts."""
+        """Reject cross-tenant writes or invalid visibility and upsert."""
 
         if not user_id:
             raise ValueError("user_id is required")
@@ -39,8 +38,13 @@ class FakeStore:
             raise ValueError("IDs and documents must have matching lengths.")
 
         for document_id, document in zip(ids, documents):
-            if document.metadata.get("user_id") != user_id:
+            if (
+                document.metadata.get("owner_user_id") != user_id
+                or document.metadata.get("user_id") != user_id
+            ):
                 raise ValueError("Tenant mismatch.")
+            if document.metadata.get("visibility") not in {"shared", "private"}:
+                raise ValueError("Invalid visibility.")
 
             self.documents_by_id[document_id] = document
 
@@ -53,13 +57,13 @@ class FakeStore:
         *,
         user_id: str,
     ) -> None:
-        """Remove trailing chunks only for the specified tenant and source."""
+        """Remove trailing chunks only for the specified owner and source."""
 
         obsolete_ids = [
             document_id
             for document_id, document in self.documents_by_id.items()
             if (
-                document.metadata.get("user_id") == user_id
+                document.metadata.get("owner_user_id") == user_id
                 and document.metadata.get("source_id") == source_id
                 and document.metadata.get("chunk_index", 0)
                 > last_chunk_index
@@ -74,8 +78,9 @@ def make_content(
     user_id: str | None = "tenant-a",
     source: str = "water-guide.txt",
     text: str | None = None,
+    visibility: str = "private",
 ) -> NormalizedContent:
-    """Build a consistent test document for the selected tenant."""
+    """Build a consistent test document for the selected owner and scope."""
 
     return NormalizedContent(
         content=text or (
@@ -86,18 +91,19 @@ def make_content(
         source=source,
         source_language="en",
         user_id=user_id,
+        visibility=visibility,
     )
 
 
 def test_ingestion_splits_and_stores_documents():
-    """Verify chunk metadata and deterministic document IDs."""
+    """Verify chunk metadata, owner_user_id, visibility, and deterministic IDs."""
 
     store = FakeStore()
     service = DocumentIngestionService(store=store)
 
     result = asyncio.run(
         service.ingest(
-            make_content(),
+            make_content(visibility="shared"),
             chunk_size=80,
             chunk_overlap=10,
         )
@@ -107,13 +113,16 @@ def test_ingestion_splits_and_stores_documents():
     assert result.chunks_created == len(store.documents)
     assert result.source == "water-guide.txt"
     assert result.source_type == "text"
+    assert result.visibility == "shared"
     assert len(result.document_ids) == len(store.documents)
     assert len(set(result.document_ids)) == len(result.document_ids)
 
     for index, document in enumerate(store.documents, start=1):
         assert document.metadata["source"] == "water-guide.txt"
         assert document.metadata["source_type"] == "text"
+        assert document.metadata["owner_user_id"] == "tenant-a"
         assert document.metadata["user_id"] == "tenant-a"
+        assert document.metadata["visibility"] == "shared"
         assert document.metadata["source_id"]
         assert document.metadata["chunk_index"] == index
         assert document.metadata["chunk_count"] == result.chunks_created
@@ -144,6 +153,27 @@ def test_reingestion_reuses_ids_for_same_tenant_and_source():
 
     assert second.document_ids == first.document_ids
     assert len(store.documents) == len(first.document_ids)
+
+
+def test_same_source_name_in_shared_and_private_scopes_do_not_collide():
+    """Shared and private copies of the same source name have distinct IDs."""
+
+    store = FakeStore()
+    service = DocumentIngestionService(store=store)
+
+    shared_doc = make_content(user_id="admin-1", visibility="shared")
+    private_doc = make_content(user_id="admin-1", visibility="private")
+
+    res_shared = asyncio.run(
+        service.ingest(shared_doc, chunk_size=80, chunk_overlap=10)
+    )
+    res_private = asyncio.run(
+        service.ingest(private_doc, chunk_size=80, chunk_overlap=10)
+    )
+
+    assert set(res_shared.document_ids).isdisjoint(set(res_private.document_ids))
+    visibilities = {doc.metadata["visibility"] for doc in store.documents}
+    assert visibilities == {"shared", "private"}
 
 
 def test_same_source_name_is_isolated_between_tenants():
@@ -180,7 +210,7 @@ def test_same_source_name_is_isolated_between_tenants():
     )
 
     owners = {
-        document.metadata["user_id"]
+        document.metadata["owner_user_id"]
         for document in store.documents
     }
 
@@ -242,13 +272,13 @@ def test_shorter_reingestion_removes_only_its_own_trailing_chunks():
     tenant_a_documents = [
         document
         for document in store.documents
-        if document.metadata["user_id"] == "tenant-a"
+        if document.metadata["owner_user_id"] == "tenant-a"
     ]
 
     tenant_b_documents = [
         document
         for document in store.documents
-        if document.metadata["user_id"] == "tenant-b"
+        if document.metadata["owner_user_id"] == "tenant-b"
     ]
 
     assert replacement.chunks_created == 1

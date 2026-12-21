@@ -1,7 +1,8 @@
-
+import time
 from uuid import uuid4
 
 from langchain_core.documents import Document
+from langchain_core.embeddings import Embeddings
 from langchain_qdrant import QdrantVectorStore
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
@@ -13,10 +14,56 @@ from qdrant_client.models import (
 
 from app.config import settings
 from app.retrieval.ollama_embedding_provider import OllamaEmbeddingProvider
+from app.services.ingestion_metrics import get_current_ingestion_metrics
+
+
+VALID_DOCUMENT_VISIBILITIES = frozenset({"shared", "private"})
+
+
+class _TimingEmbeddings(Embeddings):
+    """Transparent Embeddings proxy that isolates embedding time during upsert."""
+
+    def __init__(self, inner: Embeddings) -> None:
+        self._inner = inner
+        self._recording = True
+        self.total_embed_seconds: float = 0.0
+        self.embed_calls: int = 0
+        self.texts_embedded: int = 0
+
+    def stop_recording(self) -> None:
+        """Stop timing after ingestion upsert completes."""
+        self._recording = False
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        if not self._recording:
+            return self._inner.embed_documents(texts)
+
+        start = time.perf_counter()
+        vectors = self._inner.embed_documents(texts)
+        self.total_embed_seconds += time.perf_counter() - start
+        self.embed_calls += 1
+        self.texts_embedded += len(texts)
+        return vectors
+
+    def embed_query(self, text: str) -> list[float]:
+        if not self._recording:
+            return self._inner.embed_query(text)
+
+        start = time.perf_counter()
+        vector = self._inner.embed_query(text)
+        self.total_embed_seconds += time.perf_counter() - start
+        self.embed_calls += 1
+        return vector
+
+    async def aembed_documents(self, texts: list[str]) -> list[list[float]]:
+        return await self._inner.aembed_documents(texts)
+
+    async def aembed_query(self, text: str) -> list[float]:
+        return await self._inner.aembed_query(text)
 
 
 class QdrantStore:
-    """Provide tenant-scoped document storage and retrieval in Qdrant."""
+    """Provide visibility-aware, tenant-safe document storage and retrieval in Qdrant."""
 
     def __init__(self, collection_name: str | None = None):
         """Initialize the Qdrant client and embedding provider."""
@@ -45,6 +92,39 @@ class QdrantStore:
 
         return user_id.strip()
 
+    @staticmethod
+    def build_access_filter(user_id: str) -> Filter:
+        """Build the Qdrant access filter for an authenticated user.
+
+        A document is readable if and only if:
+          - its visibility is 'shared', OR
+          - its visibility is 'private' AND owner_user_id == user_id.
+
+        Documents missing visibility metadata match neither branch (fail-closed).
+        """
+        tenant_id = QdrantStore._validate_user_id(user_id)
+
+        return Filter(
+            should=[
+                FieldCondition(
+                    key="metadata.visibility",
+                    match=MatchValue(value="shared"),
+                ),
+                Filter(
+                    must=[
+                        FieldCondition(
+                            key="metadata.visibility",
+                            match=MatchValue(value="private"),
+                        ),
+                        FieldCondition(
+                            key="metadata.owner_user_id",
+                            match=MatchValue(value=tenant_id),
+                        ),
+                    ]
+                ),
+            ]
+        )
+
     def _get_store(self) -> QdrantVectorStore:
         """Create the vector-store adapter lazily."""
 
@@ -64,7 +144,7 @@ class QdrantStore:
         *,
         user_id: str,
     ) -> list[str]:
-        """Store documents only when every document belongs to the tenant."""
+        """Store documents only when every document has valid owner and visibility."""
 
         tenant_id = self._validate_user_id(user_id)
 
@@ -78,10 +158,20 @@ class QdrantStore:
         for index, document in enumerate(documents):
             metadata = document.metadata
 
-            if metadata.get("user_id") != tenant_id:
+            if (
+                metadata.get("owner_user_id") != tenant_id
+                or metadata.get("user_id") != tenant_id
+            ):
                 raise ValueError(
                     f"Document at index {index} does not belong to "
                     "the authenticated tenant."
+                )
+
+            visibility = metadata.get("visibility")
+            if visibility not in VALID_DOCUMENT_VISIBILITIES:
+                raise ValueError(
+                    f"Document at index {index} has an invalid visibility "
+                    f"(expected 'shared' or 'private')."
                 )
 
             source_id = metadata.get("source_id")
@@ -122,13 +212,41 @@ class QdrantStore:
 
             document_ids = list(ids)
 
-        self.store = QdrantVectorStore.from_documents(
-            documents=documents,
-            embedding=self.embeddings,
-            url=settings.qdrant_url,
-            collection_name=self.collection_name,
-            ids=document_ids,
-        )
+        metrics = get_current_ingestion_metrics()
+        timing_wrapper: _TimingEmbeddings | None = None
+        embedding_for_upsert = self.embeddings
+
+        if metrics is not None and isinstance(self.embeddings, Embeddings):
+            timing_wrapper = _TimingEmbeddings(self.embeddings)
+            embedding_for_upsert = timing_wrapper
+
+        start_total = time.perf_counter()
+        try:
+            self.store = QdrantVectorStore.from_documents(
+                documents=documents,
+                embedding=embedding_for_upsert,
+                url=settings.qdrant_url,
+                collection_name=self.collection_name,
+                ids=document_ids,
+            )
+        finally:
+            total_add_seconds = time.perf_counter() - start_total
+            if timing_wrapper is not None:
+                timing_wrapper.stop_recording()
+                if metrics is not None:
+                    metrics.embedding_seconds = (
+                        timing_wrapper.total_embed_seconds
+                    )
+                    metrics.embedding_calls = timing_wrapper.embed_calls
+                    metrics.embedding_texts_count = (
+                        timing_wrapper.texts_embedded
+                    )
+                    metrics.qdrant_upsert_seconds = max(
+                        0.0,
+                        total_add_seconds - timing_wrapper.total_embed_seconds,
+                    )
+            elif metrics is not None:
+                metrics.qdrant_upsert_seconds = total_add_seconds
 
         return document_ids
 
@@ -161,7 +279,7 @@ class QdrantStore:
             points_selector=Filter(
                 must=[
                     FieldCondition(
-                        key="metadata.user_id",
+                        key="metadata.owner_user_id",
                         match=MatchValue(value=tenant_id),
                     ),
                     FieldCondition(
@@ -184,7 +302,7 @@ class QdrantStore:
         score_threshold: float | None = None,
         user_id: str | None = None,
     ) -> list[tuple[Document, float]]:
-        """Retrieve only documents owned by the authenticated tenant."""
+        """Retrieve shared documents and private documents owned by user_id."""
 
         tenant_id = self._validate_user_id(user_id)
 
@@ -204,14 +322,7 @@ class QdrantStore:
                 "score_threshold must be between 0 and 1."
             )
 
-        search_filter = Filter(
-            must=[
-                FieldCondition(
-                    key="metadata.user_id",
-                    match=MatchValue(value=tenant_id),
-                )
-            ]
-        )
+        search_filter = self.build_access_filter(tenant_id)
 
         return await self._get_store().asimilarity_search_with_score(
             query,
