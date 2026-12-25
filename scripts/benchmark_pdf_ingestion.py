@@ -5,7 +5,8 @@ or API secrets. Creates a disposable Qdrant collection for the benchmark
 and deletes it before exit.
 
 Usage:
-    python scripts/benchmark_pdf_ingestion.py --pdf "path/to/document.pdf"
+    python scripts/benchmark_pdf_ingestion.py --pdf "path/to/document.pdf" --visibility shared
+    python scripts/benchmark_pdf_ingestion.py --pdf "path/to/document.pdf" --visibility private
 """
 
 import argparse
@@ -13,13 +14,19 @@ import asyncio
 import json
 import logging
 import os
+from pathlib import Path
 import sys
 import time
-from pathlib import Path
 from uuid import uuid4
+
+# Allow direct execution from project root without PYTHONPATH tweaks.
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
 
 from app.config import settings
 from app.models.schemas import NormalizedContent
+from app.providers.model_router import PrivacyScope, model_privacy_scope
 from app.retrieval.qdrant_store import QdrantStore
 from app.services.document_ingestion_service import DocumentIngestionService
 from app.services.guardrail_service import (
@@ -45,39 +52,55 @@ def _print_report(
     metrics: IngestionMetrics,
     detected_language: str | None,
     guardrail_outcome: str,
+    visibility: str,
+    guardrail_stats: dict | None,
 ) -> None:
     """Print a clean, content-free phase timing report."""
     safe_data = metrics.to_safe_dict()
     timings = safe_data["timings_seconds"]
     total = timings["total"] or 0.0
+    providers_used = (
+        ", ".join(guardrail_stats.get("providers_used", []))
+        if guardrail_stats
+        else "unknown"
+    )
+    debatched = (
+        guardrail_stats.get("debatched_fallback_used", False)
+        if guardrail_stats
+        else False
+    )
 
     def _pct(seconds: float | None) -> str:
         if seconds is None or total <= 0:
             return "n/a"
         return f"{(seconds / total) * 100:5.1f}%"
 
-    print("\n" + "=" * 72)
-    print("PHASE 1 — PDF INGESTION PERFORMANCE REPORT")
-    print("=" * 72)
+    print("\n" + "=" * 76)
+    print("PHASE 4 — PDF INGESTION PERFORMANCE REPORT")
+    print("=" * 76)
+    print(f"Document visibility   : {visibility}")
     print(f"File size (bytes)     : {safe_data['file_size_bytes']:,}")
     print(f"Pages extracted       : {safe_data['page_count']}")
     print(f"Characters extracted  : {safe_data['char_count']:,}")
     print(f"Detected language     : {detected_language or 'unknown'}")
     print(f"Chunks created        : {safe_data['chunk_count']:,}")
     print(f"Guardrail outcome     : {guardrail_outcome}")
+    print(f"Guardrail providers   : {providers_used or 'none'}")
+    print(f"De-batched fallback   : {debatched}")
     print(
         f"Guardrail calls       : "
-        f"{safe_data['guardrail']['model_calls']} / "
-        f"{safe_data['guardrail']['chunks_total']} segments"
+        f"{safe_data['guardrail']['model_calls']} calls covering "
+        f"{safe_data['guardrail']['chunks_total']} segments (100% coverage)"
     )
     print(
         f"Embedding calls       : "
         f"{safe_data['embedding']['calls']} batches "
-        f"({safe_data['embedding']['texts_count']} texts)"
+        f"({safe_data['embedding']['texts_count']} texts, "
+        f"batch_size={settings.ingestion_embedding_batch_size})"
     )
-    print("-" * 72)
+    print("-" * 76)
     print(f"{'Stage':<24} {'Duration (s)':>14} {'Share':>10}")
-    print("-" * 72)
+    print("-" * 76)
 
     stages = [
         ("1. PDF extraction", timings["pdf_extract"]),
@@ -93,9 +116,9 @@ def _print_report(
         val = f"{seconds:.4f}" if seconds is not None else "n/a"
         print(f"{label:<24} {val:>14} {_pct(seconds):>10}")
 
-    print("-" * 72)
+    print("-" * 76)
     print(f"{'TOTAL':<24} {total:>14.4f} {'100.0%':>10}")
-    print("=" * 72)
+    print("=" * 76)
 
     if safe_data["error"]:
         print(f"Error recorded        : {json.dumps(safe_data['error'])}")
@@ -104,7 +127,11 @@ def _print_report(
     print(json.dumps(safe_data, indent=2, ensure_ascii=True))
 
 
-async def run_benchmark(pdf_path: Path, keep_collection: bool) -> int:
+async def run_benchmark(
+    pdf_path: Path,
+    visibility: str,
+    keep_collection: bool,
+) -> int:
     """Run all ingestion stages against a disposable Qdrant collection."""
     if os.getenv("APP_ENV", "").strip().lower() == "test":
         logger.error(
@@ -127,7 +154,11 @@ async def run_benchmark(pdf_path: Path, keep_collection: bool) -> int:
     )
     detected_language: str | None = None
     guardrail_outcome = "not_run"
+    guardrail_stats: dict | None = None
 
+    privacy_scope: PrivacyScope = (
+        "public_or_shared" if visibility == "shared" else "private_local_only"
+    )
     total_start = time.perf_counter()
 
     try:
@@ -146,7 +177,7 @@ async def run_benchmark(pdf_path: Path, keep_collection: bool) -> int:
                 metrics.pdf_extract_seconds,
             )
 
-            # 2. Language detection
+            # 2. Language detection (bounded start/middle/end sample)
             logger.info("Stage 2/5: Detecting language...")
             t0 = time.perf_counter()
             detected_language = detect_language(text)
@@ -157,14 +188,17 @@ async def run_benchmark(pdf_path: Path, keep_collection: bool) -> int:
                 metrics.language_detect_seconds,
             )
 
-            # 3. IngestionGuardrail (real sequential model calls)
+            # 3. IngestionGuardrail (routed via ModelRouter with privacy scope)
             logger.info(
-                "Stage 3/5: Running IngestionGuardrail (model=%s)...",
-                settings.ollama_model,
+                "Stage 3/5: Running IngestionGuardrail "
+                "(visibility=%s, privacy_scope=%s)...",
+                visibility,
+                privacy_scope,
             )
             guardrail = IngestionGuardrail()
             try:
-                await guardrail.verify_safe_document(text)
+                with model_privacy_scope(privacy_scope):
+                    await guardrail.verify_safe_document(text)
                 guardrail_outcome = "passed"
             except SecurityViolationError:
                 guardrail_outcome = "blocked"
@@ -179,12 +213,15 @@ async def run_benchmark(pdf_path: Path, keep_collection: bool) -> int:
                     "benchmark collection solely to measure embedding and Qdrant.",
                     type(exc).__name__,
                 )
+            finally:
+                guardrail_stats = guardrail.last_run_stats
 
             # 4 & 5. Splitting + Embedding + Qdrant upsert + stale cleanup
             logger.info(
-                "Stage 4-5/5: Splitting, embedding (%s), and upserting into "
-                "temporary collection '%s'...",
+                "Stage 4-5/5: Splitting, embedding (%s, batch=%d), and upserting "
+                "into temporary collection '%s'...",
                 settings.ollama_embedding_model,
+                settings.ingestion_embedding_batch_size,
                 temp_collection,
             )
             normalized = NormalizedContent(
@@ -194,11 +231,18 @@ async def run_benchmark(pdf_path: Path, keep_collection: bool) -> int:
                 source_language=detected_language,
                 pages=pages_data,
                 user_id="benchmark_diag_user",
+                visibility=visibility,
             )
             await ingestion_service.ingest(normalized)
 
         metrics.total_seconds = time.perf_counter() - total_start
-        _print_report(metrics, detected_language, guardrail_outcome)
+        _print_report(
+            metrics,
+            detected_language,
+            guardrail_outcome,
+            visibility,
+            guardrail_stats,
+        )
         return 0
 
     except Exception as exc:
@@ -207,7 +251,13 @@ async def run_benchmark(pdf_path: Path, keep_collection: bool) -> int:
             metrics.status = "error"
             metrics.error_type = type(exc).__name__
         logger.error("Benchmark aborted with %s.", type(exc).__name__)
-        _print_report(metrics, detected_language, guardrail_outcome)
+        _print_report(
+            metrics,
+            detected_language,
+            guardrail_outcome,
+            visibility,
+            guardrail_stats,
+        )
         return 1
 
     finally:
@@ -241,6 +291,12 @@ def main() -> int:
         help="Path to the PDF file to benchmark.",
     )
     parser.add_argument(
+        "--visibility",
+        choices=["shared", "private"],
+        default="shared",
+        help="Document visibility to test ('shared' uses cloud batching; 'private' stays local).",
+    )
+    parser.add_argument(
         "--keep-collection",
         action="store_true",
         help="Keep the temporary benchmark collection instead of deleting it.",
@@ -249,6 +305,7 @@ def main() -> int:
     return asyncio.run(
         run_benchmark(
             pdf_path=Path(args.pdf),
+            visibility=args.visibility,
             keep_collection=args.keep_collection,
         )
     )

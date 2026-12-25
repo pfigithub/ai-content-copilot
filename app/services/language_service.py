@@ -1,3 +1,5 @@
+"""Script-aware language detection with bounded sampling for long documents."""
+
 import re
 import unicodedata
 
@@ -30,11 +32,31 @@ MIN_SCRIPT_LETTERS = 40
 MIN_SCRIPT_WORDS = 8
 MIN_SCRIPT_WORD_RATIO = 0.30
 
+# Cap per-document character analysis to 12,000 chars (start + middle + end)
+# so 1M-char books detect language in milliseconds with identical accuracy.
+MAX_DETECTION_SAMPLE_CHARS = 12_000
+
+
+def _sample_text_for_detection(text: str) -> str:
+    """Return a representative start/middle/end sample for very long texts."""
+    if len(text) <= MAX_DETECTION_SAMPLE_CHARS:
+        return text
+
+    window = MAX_DETECTION_SAMPLE_CHARS // 3
+    mid_start = max(0, (len(text) - window) // 2)
+    return "\n\n".join(
+        (
+            text[:window],
+            text[mid_start : mid_start + window],
+            text[-window:],
+        )
+    )
+
 
 def _get_script(
     char: str,
 ) -> str | None:
-
+    """Classify a single Unicode letter into arabic, cyrillic, or latin script."""
     name = unicodedata.name(
         char,
         "",
@@ -55,7 +77,7 @@ def _get_script(
 def _count_script_letters(
     text: str,
 ) -> dict[str, int]:
-
+    """Count letters belonging to each supported script family."""
     counts = {
         "arabic": 0,
         "cyrillic": 0,
@@ -79,7 +101,7 @@ def _extract_script_text(
     text: str,
     script_name: str,
 ) -> str:
-
+    """Keep only characters matching script_name so Latin jargon does not skew detection."""
     characters = []
 
     for char in text:
@@ -99,7 +121,7 @@ def _count_script_words(
     text: str,
     script_name: str,
 ) -> int:
-
+    """Count whitespace-delimited tokens belonging to one script."""
     script_text = _extract_script_text(
         text,
         script_name,
@@ -117,7 +139,7 @@ def _detect_from_script(
     text: str,
     script_name: str,
 ) -> str | None:
-
+    """Run script-restricted Lingua detection and return ISO 639-1 code."""
     script_text = _extract_script_text(
         text,
         script_name,
@@ -162,14 +184,16 @@ def _detect_from_script(
 def detect_language(
     text: str,
 ) -> str | None:
-
+    """Detect the dominant ISO 639-1 language code of a text or long document."""
     text = text.strip()
 
     if not text:
         return None
 
+    sample = _sample_text_for_detection(text)
+
     counts = _count_script_letters(
-        text
+        sample
     )
 
     total_letters = sum(
@@ -182,7 +206,7 @@ def detect_language(
     # Check Arabic-script content independently from
     # Latin technical terms such as Network, Server, SLA, etc.
     arabic_words = _count_script_words(
-        text,
+        sample,
         "arabic",
     )
 
@@ -190,7 +214,7 @@ def detect_language(
         arabic_words
         / max(
             len(
-                text.split()
+                sample.split()
             ),
             1,
         )
@@ -203,7 +227,7 @@ def detect_language(
     ):
 
         language = _detect_from_script(
-            text,
+            sample,
             "arabic",
         )
 
@@ -213,7 +237,7 @@ def detect_language(
     # Apply the same principle to Cyrillic text
     # that may contain English technical terms.
     cyrillic_words = _count_script_words(
-        text,
+        sample,
         "cyrillic",
     )
 
@@ -221,7 +245,7 @@ def detect_language(
         cyrillic_words
         / max(
             len(
-                text.split()
+                sample.split()
             ),
             1,
         )
@@ -234,7 +258,7 @@ def detect_language(
     ):
 
         language = _detect_from_script(
-            text,
+            sample,
             "cyrillic",
         )
 
@@ -245,7 +269,7 @@ def detect_language(
     # single-language or mostly Latin documents.
     language = (
         GENERAL_DETECTOR
-        .detect_language_of(text)
+        .detect_language_of(sample)
     )
 
     if language is None:

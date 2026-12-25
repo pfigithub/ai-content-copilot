@@ -37,8 +37,18 @@ class Settings(BaseSettings):
     allow_cloud_for_private_docs: bool = False
     cloud_request_timeout_seconds: float = 30.0
     ollama_request_timeout_seconds: float = 120.0
-    cloud_max_concurrency: int = 4
-    ollama_max_concurrency: int = 2
+    # Conservative defaults: 2 cloud workers avoid free-tier burst spikes;
+    # 1 local Ollama worker avoids KV-cache contention on a single host.
+    cloud_max_concurrency: int = 2
+    ollama_max_concurrency: int = 1
+
+    # Phase 4 ingestion optimization parameters.
+    # Cloud models safely inspect 8 x 4,000-char segments per call (~32k chars),
+    # cutting a 286-page book from 241 calls down to 31 calls. Local Ollama
+    # stays at 1 segment per call to guarantee zero context truncation.
+    guardrail_cloud_segments_per_batch: int = 8
+    guardrail_local_segments_per_batch: int = 1
+    ingestion_embedding_batch_size: int = 128
 
     app_timezone: str = "UTC"
 
@@ -177,12 +187,15 @@ class Settings(BaseSettings):
     @field_validator(
         "cloud_max_concurrency",
         "ollama_max_concurrency",
+        "guardrail_cloud_segments_per_batch",
+        "guardrail_local_segments_per_batch",
+        "ingestion_embedding_batch_size",
     )
     @classmethod
-    def validate_positive_concurrency(cls, value: int) -> int:
-        """Require at least one concurrent slot per provider."""
+    def validate_positive_int(cls, value: int) -> int:
+        """Require strictly positive batch sizes and concurrency limits."""
         if value < 1:
-            raise ValueError("Provider concurrency limit must be at least 1.")
+            raise ValueError("Batch size and concurrency limits must be at least 1.")
         return value
 
 

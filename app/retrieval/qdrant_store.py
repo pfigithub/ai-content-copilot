@@ -1,3 +1,5 @@
+"""Visibility-aware, tenant-safe document storage and retrieval in Qdrant."""
+
 import time
 from uuid import uuid4
 
@@ -35,6 +37,7 @@ class _TimingEmbeddings(Embeddings):
         self._recording = False
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        """Delegate document embedding while recording batch latency and volume."""
         if not self._recording:
             return self._inner.embed_documents(texts)
 
@@ -46,6 +49,7 @@ class _TimingEmbeddings(Embeddings):
         return vectors
 
     def embed_query(self, text: str) -> list[float]:
+        """Delegate query embedding while recording latency during ingestion setup."""
         if not self._recording:
             return self._inner.embed_query(text)
 
@@ -56,9 +60,11 @@ class _TimingEmbeddings(Embeddings):
         return vector
 
     async def aembed_documents(self, texts: list[str]) -> list[list[float]]:
+        """Delegate async document embedding directly to the wrapped provider."""
         return await self._inner.aembed_documents(texts)
 
     async def aembed_query(self, text: str) -> list[float]:
+        """Delegate async query embedding directly to the wrapped provider."""
         return await self._inner.aembed_query(text)
 
 
@@ -228,6 +234,7 @@ class QdrantStore:
                 url=settings.qdrant_url,
                 collection_name=self.collection_name,
                 ids=document_ids,
+                batch_size=settings.ingestion_embedding_batch_size,
             )
         finally:
             total_add_seconds = time.perf_counter() - start_total
