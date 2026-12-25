@@ -1,21 +1,20 @@
-
 """Tools used by the document-aware chat agent."""
 
 import asyncio
+from collections.abc import Sequence
+from datetime import datetime, timedelta
 import json
 import logging
-from collections.abc import Sequence
-
-from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from app.config import settings
-
 from ddgs import DDGS
+from langchain_core.documents import Document
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.tools import BaseTool, tool
 from langgraph.prebuilt import ToolRuntime
 
+from app.config import settings
+from app.providers.model_router import PrivacyScope, model_privacy_scope
 from app.rag.evidence_sufficiency import EvidenceSufficiencyEvaluator
 from app.rag.query_contextualizer import QueryContextualizer
 from app.rag.rag_chain import RAGChain
@@ -60,12 +59,24 @@ def _get_prior_conversation_history(
     ]
 
 
+def _privacy_scope_for_results(
+    results: Sequence[tuple[Document, float]],
+) -> PrivacyScope:
+    """Return 'private_local_only' if any retrieved document is not explicitly shared."""
+    if any(
+        document.metadata.get("visibility") != "shared"
+        for document, _score in results
+    ):
+        return "private_local_only"
+    return "public_or_shared"
+
+
 async def _run_internal_document_search(
     query: str,
     runtime: ToolRuntime,
     retriever: ContentRetriever,
 ) -> str:
-    """Run tenant-isolated document retrieval using the current graph runtime."""
+    """Run visibility-aware document retrieval using the current graph runtime."""
     if not query or not query.strip():
         return "The document search query cannot be empty."
 
@@ -142,57 +153,65 @@ async def _run_internal_document_search(
                 "to definitively answer this question."
             )
 
-        assessment = await evaluator.evaluate(
-            question=standalone_query,
-            results=results,
-        )
+        evidence_privacy = _privacy_scope_for_results(results)
 
-        if not assessment.sufficient:
-            logger.info(
-                "Initial evidence was insufficient; attempting alternative retrieval."
-            )
-
-            alternative_query = await planner.create_alternative_query(
+        with model_privacy_scope(evidence_privacy):
+            assessment = await evaluator.evaluate(
                 question=standalone_query,
-                attempted_query=standalone_query,
+                results=results,
             )
 
-            if (
-                not alternative_query
-                or alternative_query.strip().casefold()
-                == standalone_query.casefold()
-            ):
-                return (
-                    "Insufficient evidence found in the documents "
-                    "to definitively answer this question."
+            if not assessment.sufficient:
+                logger.info(
+                    "Initial evidence was insufficient; attempting alternative retrieval."
                 )
 
-            alternative_results = await retrieve(alternative_query.strip())
-
-            if not alternative_results:
-                return (
-                    "Insufficient evidence found in the documents "
-                    "to definitively answer this question."
+                alternative_query = await planner.create_alternative_query(
+                    question=standalone_query,
+                    attempted_query=standalone_query,
                 )
 
-            alternative_assessment = await evaluator.evaluate(
-                question=standalone_query,
-                results=alternative_results,
+                if (
+                    not alternative_query
+                    or alternative_query.strip().casefold()
+                    == standalone_query.casefold()
+                ):
+                    return (
+                        "Insufficient evidence found in the documents "
+                        "to definitively answer this question."
+                    )
+
+                alternative_results = await retrieve(alternative_query.strip())
+
+                if not alternative_results:
+                    return (
+                        "Insufficient evidence found in the documents "
+                        "to definitively answer this question."
+                    )
+
+                # Re-evaluate privacy scope on the alternative document set too.
+                alt_privacy = _privacy_scope_for_results(alternative_results)
+                with model_privacy_scope(alt_privacy):
+                    alternative_assessment = await evaluator.evaluate(
+                        question=standalone_query,
+                        results=alternative_results,
+                    )
+
+                    if not alternative_assessment.sufficient:
+                        return (
+                            "Insufficient evidence found in the documents "
+                            "to definitively answer this question."
+                        )
+
+                    results = alternative_results
+
+        final_privacy = _privacy_scope_for_results(results)
+        with model_privacy_scope(final_privacy):
+            rag_response = await rag_chain.answer_from_results(
+                query=standalone_query,
+                results=results,
+                history=chat_history,
             )
-
-            if not alternative_assessment.sufficient:
-                return (
-                    "Insufficient evidence found in the documents "
-                    "to definitively answer this question."
-                )
-
-            results = alternative_results
-
-        rag_response = await rag_chain.answer_from_results(
-            query=standalone_query,
-            results=results,
-            history=chat_history,
-        )
 
         sources_json = json.dumps(
             [
@@ -240,7 +259,6 @@ def create_internal_document_search_tool(
         )
 
     return search_internal_documents
-
 
 
 def _search_web_sync(query: str) -> str:
@@ -296,7 +314,6 @@ async def search_web(query: str) -> str:
             "The web search is temporarily unavailable. "
             "Do not present time-sensitive information as verified."
         )
-
 
 
 def _build_datetime_context(now: datetime) -> dict:

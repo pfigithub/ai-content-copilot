@@ -1,29 +1,29 @@
+"""Rewrite context-dependent follow-up questions into standalone search queries."""
+
 from langchain_core.messages import BaseMessage
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import Runnable
-from langchain_ollama import ChatOllama
 from pydantic import BaseModel
 
-from app.config import settings
+from app.providers.model_router import ModelRouter, get_model_router
 
 
 class ContextualizedQuery(BaseModel):
+    """Structured output schema for the standalone rewritten query."""
+
     query: str
 
 
 class QueryContextualizer:
+    """Resolve conversational references without answering the user's question."""
+
     def __init__(
         self,
         model: Runnable | None = None,
+        router: ModelRouter | None = None,
     ):
-        if model is None:
-            model = ChatOllama(
-                model=settings.ollama_model,
-                base_url=settings.ollama_base_url,
-                temperature=0,
-            )
-
-        prompt = ChatPromptTemplate.from_messages(
+        """Allow model injection for offline unit tests, otherwise use ModelRouter."""
+        self.prompt = ChatPromptTemplate.from_messages(
             [
                 (
                     "system",
@@ -51,17 +51,22 @@ class QueryContextualizer:
             ]
         )
 
-        structured_model = model.with_structured_output(
-            ContextualizedQuery
-        )
-
-        self.chain = prompt | structured_model
+        if model is not None:
+            structured_model = model.with_structured_output(
+                ContextualizedQuery
+            )
+            self.chain = self.prompt | structured_model
+            self.router: ModelRouter | None = None
+        else:
+            self.chain = None
+            self.router = router or get_model_router()
 
     async def contextualize(
         self,
         question: str,
         history: list[BaseMessage] | None = None,
     ) -> str:
+        """Rewrite a question using prior turns into a standalone search query."""
         if not question or not question.strip():
             raise ValueError(
                 "Question cannot be empty."
@@ -70,13 +75,21 @@ class QueryContextualizer:
         history_text = self._format_history(
             history or []
         )
+        variables = {
+            "history": history_text,
+            "question": question,
+        }
 
-        result = await self.chain.ainvoke(
-            {
-                "history": history_text,
-                "question": question,
-            }
-        )
+        if self.chain is not None:
+            result = await self.chain.ainvoke(variables)
+        else:
+            messages = self.prompt.format_messages(**variables)
+            routed = await self.router.ainvoke(
+                "rag_helper",
+                messages,
+                structured_output_schema=ContextualizedQuery,
+            )
+            result = routed.output
 
         return result.query.strip()
 
@@ -84,6 +97,7 @@ class QueryContextualizer:
     def _format_history(
         messages: list[BaseMessage],
     ) -> str:
+        """Format LangChain messages into a plain-text conversation transcript."""
         if not messages:
             return "No previous conversation."
 

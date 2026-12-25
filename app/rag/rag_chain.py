@@ -1,51 +1,60 @@
-from pydantic import BaseModel
+"""Grounded RAG synthesis chain with source provenance and privacy routing."""
+
 from langchain_core.documents import Document
 from langchain_core.messages import BaseMessage
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import Runnable
-from langchain_ollama import ChatOllama
+from pydantic import BaseModel
 
-from app.config import settings
+from app.providers.model_router import (
+    ModelRouter,
+    PrivacyScope,
+    get_model_router,
+)
 from app.retrieval.retriever import ContentRetriever
 
 
 class RAGAnswer(BaseModel):
+    """Structured answer returned by the grounded RAG synthesis model."""
+
     answer: str
 
 
 class RAGSource(BaseModel):
+    """Metadata describing one retrieved chunk supporting a RAG answer."""
+
     source: str | None = None
     source_type: str | None = None
+    visibility: str | None = None
     chunk_index: int | None = None
     chunk_count: int | None = None
     score: float
 
 
 class RAGResponse(BaseModel):
+    """Final grounded answer paired with its retrieved source citations."""
+
     answer: str
     sources: list[RAGSource]
 
 
 class RAGChain:
+    """Generate evidence-grounded answers routed by document privacy scope."""
+
     def __init__(
         self,
         retriever: ContentRetriever | None = None,
         model: Runnable | None = None,
+        router: ModelRouter | None = None,
     ):
+        """Allow retriever/model injection for offline tests, else use ModelRouter."""
         self.retriever = (
             retriever
             if retriever is not None
             else ContentRetriever()
         )
 
-        if model is None:
-            model = ChatOllama(
-                model=settings.ollama_model,
-                base_url=settings.ollama_base_url,
-                temperature=0,
-            )
-
-        prompt = ChatPromptTemplate.from_messages(
+        self.prompt = ChatPromptTemplate.from_messages(
             [
                 (
                     "system",
@@ -131,11 +140,25 @@ class RAGChain:
             ]
         )
 
-        structured_model = model.with_structured_output(
-            RAGAnswer
-        )
+        if model is not None:
+            structured_model = model.with_structured_output(RAGAnswer)
+            self.chain = self.prompt | structured_model
+            self.router: ModelRouter | None = None
+        else:
+            self.chain = None
+            self.router = router or get_model_router()
 
-        self.chain = prompt | structured_model
+    @staticmethod
+    def _privacy_scope_for_results(
+        results: list[tuple[Document, float]],
+    ) -> PrivacyScope:
+        """Force local-only inference whenever any retrieved chunk is not shared."""
+        if any(
+            document.metadata.get("visibility") != "shared"
+            for document, _score in results
+        ):
+            return "private_local_only"
+        return "public_or_shared"
 
     async def answer(
         self,
@@ -143,6 +166,7 @@ class RAGChain:
         k: int = 4,
         score_threshold: float | None = None,
     ) -> RAGResponse:
+        """Retrieve relevant documents and synthesize a grounded response."""
         if not query or not query.strip():
             raise ValueError("Query cannot be empty.")
 
@@ -164,6 +188,7 @@ class RAGChain:
         history: list[BaseMessage] | None = None,
         user_preferences: list[dict] | None = None,
     ) -> RAGResponse:
+        """Generate a grounded answer from pre-retrieved documents and scores."""
         if not query or not query.strip():
             raise ValueError("Query cannot be empty.")
 
@@ -196,6 +221,9 @@ class RAGChain:
                     source_type=document.metadata.get(
                         "source_type"
                     ),
+                    visibility=document.metadata.get(
+                        "visibility"
+                    ),
                     chunk_index=document.metadata.get(
                         "chunk_index"
                     ),
@@ -207,23 +235,29 @@ class RAGChain:
             )
 
         context = "\n\n".join(context_parts)
-        
-        history_text = self._format_history(
-            history or []
-        )
-        
+        history_text = self._format_history(history or [])
         user_preferences_text = self._format_preferences(
             user_preferences or []
         )
 
-        result = await self.chain.ainvoke(
-            {
-                "user_preferences": user_preferences_text,
-                "history": history_text,
-                "question": query,
-                "context": context,
-            }
-        )
+        variables = {
+            "user_preferences": user_preferences_text,
+            "history": history_text,
+            "question": query,
+            "context": context,
+        }
+
+        if self.chain is not None:
+            result = await self.chain.ainvoke(variables)
+        else:
+            messages = self.prompt.format_messages(**variables)
+            routed = await self.router.ainvoke(
+                "rag_answer",
+                messages,
+                privacy_scope=self._privacy_scope_for_results(results),
+                structured_output_schema=RAGAnswer,
+            )
+            result = routed.output
 
         return RAGResponse(
             answer=result.answer,
@@ -234,11 +268,12 @@ class RAGChain:
     def _format_history(
         messages: list[BaseMessage],
     ) -> str:
-        if not messages :
+        """Format conversation history as passive contextual text."""
+        if not messages:
             return "No previous conversation."
-        
+
         parts = []
-        
+
         for message in messages:
             if message.type == "human":
                 role = "User"
@@ -246,17 +281,18 @@ class RAGChain:
                 role = "Assistant"
             else:
                 role = message.type
-                
+
             parts.append(
                 f"{role}: {message.content}"
             )
-    
+
         return "\n".join(parts)
-    
+
     @staticmethod
     def _format_preferences(
         preferences: list[dict],
     ) -> str:
+        """Format explicit user preferences for style personalization only."""
         if not preferences:
             return "No user preferences."
 
@@ -277,13 +313,13 @@ class RAGChain:
             if parts
             else "No user preferences."
         )
-    
-    
+
     @staticmethod
     def _format_document(
         index: int,
         document: Document,
     ) -> str:
+        """Wrap one document chunk in explicit untrusted <document> tags."""
         source = (
             document.metadata.get("source")
             or "unknown"

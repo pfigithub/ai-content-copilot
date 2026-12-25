@@ -1,3 +1,5 @@
+"""Admin-only document ingestion endpoints with performance and privacy controls."""
+
 import logging
 import os
 import tempfile
@@ -24,6 +26,7 @@ from app.models.schemas import (
     NormalizedContent,
     TaskName,
 )
+from app.providers.model_router import PrivacyScope, model_privacy_scope
 from app.services.document_ingestion_service import DocumentIngestionService
 from app.services.guardrail_service import (
     IngestionGuardrail,
@@ -49,7 +52,19 @@ UPLOAD_CHUNK_SIZE_BYTES = 1024 * 1024
 def get_document_ingestion_service(
     request: Request,
 ) -> DocumentIngestionService:
+    """Return the application-wide document ingestion service."""
     return request.app.state.document_ingestion_service
+
+
+def _privacy_scope_for_visibility(
+    visibility: DocumentVisibility,
+) -> PrivacyScope:
+    """Map document visibility to the ModelRouter privacy boundary.
+
+    Private documents MUST remain local-only so confidential content never
+    leaves the machine for free-tier cloud inference.
+    """
+    return "public_or_shared" if visibility == "shared" else "private_local_only"
 
 
 @router.post("/ingest", response_model=DocumentIngestionResponse)
@@ -87,10 +102,14 @@ async def ingest_content_endpoint(
             metrics.char_count = len(normalized_content.content)
 
             guardrail = IngestionGuardrail()
+            doc_privacy_scope = _privacy_scope_for_visibility(
+                normalized_content.visibility
+            )
             try:
-                await guardrail.verify_safe_document(
-                    normalized_content.content
-                )
+                with model_privacy_scope(doc_privacy_scope):
+                    await guardrail.verify_safe_document(
+                        normalized_content.content
+                    )
             except SecurityViolationError as exc:
                 metrics.status = "blocked"
                 metrics.guardrail_blocked = True
@@ -208,10 +227,14 @@ async def ingest_pdf_endpoint(
             )
 
             guardrail = IngestionGuardrail()
+            doc_privacy_scope = _privacy_scope_for_visibility(
+                normalized_content.visibility
+            )
             try:
-                await guardrail.verify_safe_document(
-                    normalized_content.content
-                )
+                with model_privacy_scope(doc_privacy_scope):
+                    await guardrail.verify_safe_document(
+                        normalized_content.content
+                    )
             except SecurityViolationError as exc:
                 metrics.status = "blocked"
                 metrics.guardrail_blocked = True

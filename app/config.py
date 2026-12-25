@@ -1,3 +1,5 @@
+"""Centralized, validated application configuration loaded from environment."""
+
 import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -7,6 +9,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 _USER_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_PROVIDER_NAME_PATTERN = re.compile(r"^[a-z0-9_-]{0,32}$")
 
 
 class Settings(BaseSettings):
@@ -19,8 +22,23 @@ class Settings(BaseSettings):
     qdrant_url: str = "http://127.0.0.1:6333"
     qdrant_collection: str = "content_copilot"
 
+    # Cloud provider configuration (free-tier by default; never silently billed).
+    # Verified active via Phase 3 benchmark (5/5 pass, ~3-4.7s latency).
     gemini_api_key: str | None = None
-    gemini_model: str = "gemini-3.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
+    # Optional dedicated Gemini model for guardrails (defaults to gemini_model).
+    gemini_guardrail_model: str = ""
+
+    # Model router priority and safety controls.
+    # Leave primary/secondary empty or "none" to disable cloud routing.
+    model_router_primary_cloud: str = "gemini"
+    model_router_secondary_cloud: str = ""
+    # Privacy default: private documents and private-doc turns stay strictly local.
+    allow_cloud_for_private_docs: bool = False
+    cloud_request_timeout_seconds: float = 30.0
+    ollama_request_timeout_seconds: float = 120.0
+    cloud_max_concurrency: int = 4
+    ollama_max_concurrency: int = 2
 
     app_timezone: str = "UTC"
 
@@ -116,7 +134,6 @@ class Settings(BaseSettings):
             )
         return value
 
-
     @field_validator("app_timezone")
     @classmethod
     def validate_app_timezone(cls, value: str) -> str:
@@ -127,6 +144,45 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"Invalid IANA timezone: {value}"
             )
+        return value
+
+    @field_validator(
+        "model_router_primary_cloud",
+        "model_router_secondary_cloud",
+    )
+    @classmethod
+    def validate_provider_name(cls, value: str) -> str:
+        """Normalize and validate configured cloud provider identifiers."""
+        normalized = (value or "").strip().lower()
+        if normalized == "none":
+            return ""
+        if not _PROVIDER_NAME_PATTERN.fullmatch(normalized):
+            raise ValueError(
+                "Provider names may only contain lowercase letters, digits, "
+                "underscores, or hyphens."
+            )
+        return normalized
+
+    @field_validator(
+        "cloud_request_timeout_seconds",
+        "ollama_request_timeout_seconds",
+    )
+    @classmethod
+    def validate_positive_timeout(cls, value: float) -> float:
+        """Require strictly positive provider timeouts."""
+        if value <= 0:
+            raise ValueError("Provider timeout must be greater than zero.")
+        return value
+
+    @field_validator(
+        "cloud_max_concurrency",
+        "ollama_max_concurrency",
+    )
+    @classmethod
+    def validate_positive_concurrency(cls, value: int) -> int:
+        """Require at least one concurrent slot per provider."""
+        if value < 1:
+            raise ValueError("Provider concurrency limit must be at least 1.")
         return value
 
 
