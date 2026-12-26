@@ -17,7 +17,10 @@ from app.providers.model_router import (
     ModelRouter,
     get_model_router,
 )
-from app.services.ingestion_metrics import get_current_ingestion_metrics
+from app.services.ingestion_metrics import (
+    get_current_ingestion_metrics,
+    report_ingestion_progress,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -206,22 +209,7 @@ class BatchIngestionSecurityAssessment(BaseModel):
 
 
 class IngestionGuardrail:
-    """Inspect complete documents for actionable prompt injection with batching.
-
-    Phase 4 architecture:
-    - Preserves 100% document coverage across all 4,000-char segments.
-    - Prepends a contiguous 200-char overlap from the preceding segment to
-      each subsequent segment so attacks split across any boundary stay intact.
-    - On cloud routes (shared documents), groups multiple segments into one
-      batch call with bounded concurrency (`cloud_max_concurrency`).
-    - Distinguishes transient cloud blips from hard quota/auth failures:
-      transient blips de-batch only the failed batch locally, whereas hard
-      failures (429/403/404) or 3 consecutive cloud failures switch remaining
-      batches to single-segment local Ollama inspection.
-    - On any `is_safe=False`, sets an abort flag before releasing the semaphore,
-      cancels all remaining tasks immediately, and raises `SecurityViolationError`
-      without failing over to another model.
-    """
+    """Inspect complete documents for actionable prompt injection with batching."""
 
     SYSTEM_PROMPT = """
 You are a security classifier for an AI document ingestion system.
@@ -345,12 +333,7 @@ or deploying those instructions.
         batch_items: list[tuple[int, str, str]],
         total_segments: int,
     ) -> list:
-        """Build classification messages for a multi-segment cloud batch.
-
-        Prepends each segment's trailing 200-char overlap contiguously inside its
-        `<segment>` body so attacks split across any intra-batch or inter-batch
-        boundary appear completely unbroken.
-        """
+        """Build classification messages for a multi-segment cloud batch."""
         parts: list[str] = []
         for segment_index, segment_text, previous_tail in batch_items:
             combined_text = (
@@ -419,7 +402,6 @@ or deploying those instructions.
             else self.router.settings.ollama_max_concurrency
         )
 
-        # Group segments into contiguous batches; every segment is covered.
         batches: list[list[tuple[int, str, str]]] = [
             segments[i : i + batch_size]
             for i in range(0, total_chunks, batch_size)
@@ -436,6 +418,8 @@ or deploying those instructions.
             "providers_used": set(),
             "debatched_fallback_used": False,
         }
+
+        await report_ingestion_progress(0, total_chunks)
 
         async def _scan_segments_locally_one_by_one(
             batch: list[tuple[int, str, str]],
@@ -475,6 +459,10 @@ or deploying those instructions.
                         )
                     )
                 state["chunks_completed"] += 1
+                await report_ingestion_progress(
+                    state["chunks_completed"],
+                    total_chunks,
+                )
 
         async def _process_batch(
             batch: list[tuple[int, str, str]],
@@ -482,13 +470,10 @@ or deploying those instructions.
             nonlocal aborted, cloud_exhausted, consecutive_cloud_failures
 
             async with semaphore:
-                # Re-check immediately after acquiring the slot so queued tasks
-                # never fire extra model calls after another batch aborts.
                 if aborted:
                     return
 
                 try:
-                    # Single-segment batch: run standard single-segment schema.
                     if len(batch) == 1:
                         seg_idx, seg_text, seg_prev_tail = batch[0]
                         state["model_calls"] += 1
@@ -525,8 +510,11 @@ or deploying those instructions.
                                 )
                             )
                         state["chunks_completed"] += 1
+                        await report_ingestion_progress(
+                            state["chunks_completed"],
+                            total_chunks,
+                        )
                     else:
-                        # Multi-segment cloud batch with smart circuit-breaker fallback.
                         if cloud_exhausted or not cloud_candidates:
                             state["debatched_fallback_used"] = True
                             await _scan_segments_locally_one_by_one(batch)
@@ -540,8 +528,6 @@ or deploying those instructions.
 
                             state["model_calls"] += 1
                             try:
-                                # Run multi-segment batch ONLY on cloud candidates so
-                                # oversized prompts are never silently truncated locally.
                                 routed = await self.router.ainvoke(
                                     "guardrail_ingestion",
                                     messages,
@@ -618,8 +604,11 @@ or deploying those instructions.
                                         )
                                     )
                                 state["chunks_completed"] += len(batch)
+                                await report_ingestion_progress(
+                                    state["chunks_completed"],
+                                    total_chunks,
+                                )
 
-                    # Emit content-free periodic progress logs for long documents.
                     completed = state["chunks_completed"]
                     if total_chunks >= self.PROGRESS_LOG_INTERVAL and (
                         completed - state["last_logged_chunks"]
@@ -636,7 +625,6 @@ or deploying those instructions.
                             time.perf_counter() - start,
                         )
                 except Exception:
-                    # Signal abort BEFORE releasing the semaphore on any fatal exit.
                     aborted = True
                     raise
 
@@ -651,7 +639,6 @@ or deploying those instructions.
                     return_when=asyncio.FIRST_COMPLETED,
                 )
 
-                # Prioritize SecurityViolationError over any concurrent error.
                 first_security_error: SecurityViolationError | None = None
                 first_other_error: BaseException | None = None
 
@@ -674,7 +661,6 @@ or deploying those instructions.
                     raise first_other_error
         finally:
             aborted = True
-            # Fail-fast cleanup: cancel any still-running batches cleanly.
             for task in pending:
                 task.cancel()
             if pending:
@@ -713,6 +699,7 @@ or deploying those instructions.
 
         try:
             if self.model is not None:
+                await report_ingestion_progress(0, total_chunks)
                 for index, chunk, _prev_tail in segments:
                     model_calls += 1
                     messages = self._build_single_segment_messages(
@@ -734,6 +721,7 @@ or deploying those instructions.
                                 f"{result.reason}"
                             )
                         )
+                    await report_ingestion_progress(index, total_chunks)
                     if total_chunks >= self.PROGRESS_LOG_INTERVAL and (
                         index % self.PROGRESS_LOG_INTERVAL == 0
                         or index == total_chunks

@@ -1,3 +1,5 @@
+"""FastAPI application factory and shared resource lifespan management."""
+
 import os
 
 # Enforce strict checkpoint deserialization before importing LangGraph.
@@ -44,10 +46,15 @@ from app.memory.proposal_repository import (
     MemoryProposalRepository,
     PostgresMemoryProposalRepository,
 )
-from app.services.document_ingestion_service import DocumentIngestionService
+from app.rag.evidence_sufficiency import EvidenceSufficiencyEvaluator
 from app.rag.rag_graph import RAGGraph
 from app.rag.research_query_planner import ResearchQueryPlanner
-from app.rag.evidence_sufficiency import EvidenceSufficiencyEvaluator
+from app.services.document_ingestion_service import DocumentIngestionService
+from app.services.ingestion_job_repository import (
+    InMemoryIngestionJobRepository,
+    PostgresIngestionJobRepository,
+)
+from app.services.ingestion_job_worker import IngestionJobWorker
 
 
 def configure_app_resources(
@@ -125,7 +132,23 @@ def create_app(
                 proposal_repository=proposal_repository,
             )
 
-            yield
+            # Durable ingestion jobs (in-memory equivalent + lightweight worker).
+            ingestion_job_repo = InMemoryIngestionJobRepository()
+            await ingestion_job_repo.setup()
+            application.state.ingestion_job_repository = ingestion_job_repo
+
+            ingestion_job_worker = IngestionJobWorker(
+                repository=ingestion_job_repo,
+                ingestion_service=application.state.document_ingestion_service,
+                poll_interval_seconds=0.1,
+            )
+            application.state.ingestion_job_worker = ingestion_job_worker
+            await ingestion_job_worker.start()
+
+            try:
+                yield
+            finally:
+                await ingestion_job_worker.stop()
             return
 
         postgres_uri = get_postgres_uri()
@@ -140,7 +163,7 @@ def create_app(
             )
 
             # Connection pool for transactional repository operations
-            # (proposals, auth, refresh tokens, password reset requests).
+            # (proposals, auth, refresh tokens, password reset requests, jobs).
             proposal_pool = AsyncConnectionPool(
                 conninfo=postgres_uri,
                 min_size=1,
@@ -180,6 +203,12 @@ def create_app(
                 reset_request_repo
             )
 
+            ingestion_job_repo = PostgresIngestionJobRepository(
+                pool=proposal_pool
+            )
+            await ingestion_job_repo.setup()
+            application.state.ingestion_job_repository = ingestion_job_repo
+
             await store.setup()
             await checkpointer.setup()
 
@@ -189,6 +218,15 @@ def create_app(
                 checkpointer=checkpointer,
                 proposal_repository=proposal_repository,
             )
+
+            ingestion_job_worker = IngestionJobWorker(
+                repository=ingestion_job_repo,
+                ingestion_service=application.state.document_ingestion_service,
+            )
+            application.state.ingestion_job_worker = ingestion_job_worker
+            await ingestion_job_worker.start()
+            # Stop the background worker BEFORE closing the PostgreSQL pool.
+            stack.push_async_callback(ingestion_job_worker.stop)
 
             yield
 

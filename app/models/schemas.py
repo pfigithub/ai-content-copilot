@@ -1,4 +1,8 @@
+"""Pydantic request and response schemas for content, RAG, chat, and ingestion."""
+
+from datetime import datetime
 from typing import Literal
+
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -17,9 +21,18 @@ TaskName = Literal["summarize", "analyze", "ideas"]
 
 DocumentVisibility = Literal["shared", "private"]
 
+IngestionJobStatus = Literal[
+    "queued",
+    "running",
+    "completed",
+    "failed",
+    "cancelled",
+]
+
 
 class ContentRequest(BaseModel):
     """Validate content supplied for analysis or document ingestion."""
+
     model_config = ConfigDict(extra="forbid")
 
     text: str | None = Field(default=None, min_length=1, description="Text to analyze or index.")
@@ -86,6 +99,8 @@ class DocumentIngestionRequest(ContentRequest):
 
 
 class NormalizedContent(BaseModel):
+    """Normalized internal representation passed through ingestion and analysis."""
+
     content: str
     source_type: Literal["text", "url", "pdf"]
     source: str | None = None
@@ -99,6 +114,7 @@ class NormalizedContent(BaseModel):
 
 class RAGQueryRequest(BaseModel):
     """Validate a question and its retrieval limit for the RAG API."""
+
     model_config = ConfigDict(extra="forbid")
 
     question: str = Field(
@@ -121,11 +137,34 @@ class RAGQueryRequest(BaseModel):
 
 class DocumentIngestionResponse(BaseModel):
     """Describe the result of storing content in the vector database."""
+
     source_type: Literal["text", "url", "pdf"]
     source: str | None = None
     visibility: DocumentVisibility = "private"
     chunks_created: int = Field(ge=1, description="Number of document chunks stored.")
     document_ids: list[str] = Field(min_length=1, description="IDs assigned to the stored document chunks.")
+
+
+class IngestionJobResponse(BaseModel):
+    """Public status snapshot of a durable background document ingestion job."""
+
+    job_id: str
+    source_type: Literal["text", "url", "pdf"]
+    source: str | None = None
+    visibility: DocumentVisibility
+    status: IngestionJobStatus
+    stage: str
+    progress_current: int = Field(ge=0)
+    progress_total: int = Field(ge=0)
+    progress_percent: int = Field(ge=0, le=100)
+    chunks_created: int | None = None
+    error_message: str | None = None
+    cancel_requested: bool = False
+    can_retry: bool = False
+    created_at: datetime
+    started_at: datetime | None = None
+    updated_at: datetime
+    finished_at: datetime | None = None
 
 
 class SummaryResult(BaseModel):
@@ -172,6 +211,7 @@ class IdeasContentResponse(BaseContentResponse):
 
 class ChatRequest(BaseModel):
     """The structure of a chat request coming from a user or client."""
+
     query: str = Field(
         ..., description="The user's question or message.",
         min_length=1, max_length=1000

@@ -37,12 +37,17 @@ AUTH_ADMIN_PASSWORD_RESETS = (
     f"{API_BASE}/api/v1/auth/admin/password-resets"
 )
 
-# Content endpoints
+# Content & synchronous ingestion endpoints
 CHAT_URL = f"{API_BASE}/api/v1/chat/"
 CONTENT_ANALYZE = f"{API_BASE}/api/v1/content/analyze-content"
 CONTENT_PDF = f"{API_BASE}/api/v1/content/analyze-pdf"
 INGEST_PDF = f"{API_BASE}/api/v1/documents/ingest-pdf"
 INGEST_CONTENT = f"{API_BASE}/api/v1/documents/ingest"
+
+# Durable background ingestion job endpoints (Phase 5)
+INGEST_JOBS = f"{API_BASE}/api/v1/documents/jobs"
+INGEST_JOB_PDF = f"{API_BASE}/api/v1/documents/jobs/ingest-pdf"
+INGEST_JOB_CONTENT = f"{API_BASE}/api/v1/documents/jobs/ingest"
 
 # (connect, read) timeout. Read is long because chat can wait on Ollama.
 REQUEST_TIMEOUT = (5, 120)

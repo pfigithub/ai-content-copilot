@@ -50,6 +50,11 @@ class Settings(BaseSettings):
     guardrail_local_segments_per_batch: int = 1
     ingestion_embedding_batch_size: int = 128
 
+    # Phase 5 durable ingestion staging directory (kept strictly outside the
+    # MCP workspace so uploaded private files are never visible to OS tools).
+    # Empty string defaults to `<os_temp>/ai_content_copilot_jobs`.
+    ingestion_staging_dir: str = ""
+
     app_timezone: str = "UTC"
 
     # Maps SHA-256 API-key digests to server-controlled user IDs.

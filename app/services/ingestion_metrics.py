@@ -1,6 +1,6 @@
-"""Safe, privacy-preserving performance metrics for document ingestion."""
+"""Safe, privacy-preserving performance metrics and progress hooks for ingestion."""
 
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -90,8 +90,15 @@ class IngestionMetrics:
         }
 
 
+ProgressCallback = Callable[[int, int], Awaitable[None]]
+
 _current_ingestion_metrics: ContextVar[IngestionMetrics | None] = ContextVar(
     "current_ingestion_metrics",
+    default=None,
+)
+
+_current_progress_callback: ContextVar[ProgressCallback | None] = ContextVar(
+    "current_ingestion_progress_callback",
     default=None,
 )
 
@@ -111,6 +118,25 @@ def ingestion_metrics_scope(
         yield metrics
     finally:
         _current_ingestion_metrics.reset(token)
+
+
+@contextmanager
+def ingestion_progress_scope(
+    callback: ProgressCallback,
+) -> Iterator[ProgressCallback]:
+    """Bind an async progress callback (completed, total) for durable job updates."""
+    token = _current_progress_callback.set(callback)
+    try:
+        yield callback
+    finally:
+        _current_progress_callback.reset(token)
+
+
+async def report_ingestion_progress(completed: int, total: int) -> None:
+    """Notify the active durable job worker of incremental guardrail progress."""
+    callback = _current_progress_callback.get()
+    if callback is not None:
+        await callback(completed, total)
 
 
 def log_ingestion_metrics(
