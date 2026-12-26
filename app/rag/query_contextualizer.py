@@ -15,7 +15,7 @@ class ContextualizedQuery(BaseModel):
 
 
 class QueryContextualizer:
-    """Resolve conversational references without answering the user's question."""
+    """Resolve conversational references without polluting unrelated new topics."""
 
     def __init__(
         self,
@@ -30,11 +30,15 @@ class QueryContextualizer:
                     (
                         "You rewrite the user's latest question "
                         "into a self-contained search query.\n\n"
-                        "Use the conversation history only to resolve "
-                        "references such as 'this method', 'that one', "
+                        "Use the conversation history ONLY to resolve "
+                        "ambiguous references such as 'this method', 'that one', "
                         "'it', or other context-dependent expressions.\n\n"
+                        "TOPIC SHIFT RULE (CRITICAL): If the latest question is "
+                        "already self-contained or introduces a new, unrelated "
+                        "topic, return the latest question unchanged without "
+                        "injecting words or entities from earlier turns.\n\n"
                         "Do not assume that statements in the conversation history are true.\n"
-                        "Preserve the user's original intent.\n"
+                        "Preserve the user's original intent and language.\n"
                         "Do not answer the question.\n"
                         "Return only the rewritten standalone query."
                     ),

@@ -24,10 +24,18 @@ from app.retrieval.retriever import ContentRetriever
 
 logger = logging.getLogger(__name__)
 
-DOCUMENT_RETRIEVAL_TIMEOUT_SECONDS = 10.0
+# Allow enough headroom for local Ollama model swaps (chat <-> embedding).
+DOCUMENT_RETRIEVAL_TIMEOUT_SECONDS = 25.0
 WEB_SEARCH_TIMEOUT_SECONDS = 10.0
 DEFAULT_RETRIEVAL_K = 8
 MAX_RETRIEVAL_K = 20
+
+# Conservative relative relevance filter thresholds:
+# Only active when top_score >= 0.60 so lower-scoring Persian hits (e.g. ~0.44)
+# are never dropped when no high-score match exists.
+STRONG_MATCH_TOP_SCORE = 0.60
+RELATIVE_NOISE_GAP = 0.22
+TAIL_NOISE_CEILING = 0.50
 
 
 def _get_prior_conversation_history(
@@ -69,6 +77,51 @@ def _privacy_scope_for_results(
     ):
         return "private_local_only"
     return "public_or_shared"
+
+
+def _filter_relevant_results(
+    results: list[tuple[Document, float]],
+) -> list[tuple[Document, float]]:
+    """Drop clear low-score tail noise when a strong semantic match is present.
+
+    Example: if top_score is 0.84 and a second unrelated document scores 0.41,
+    0.41 is both below 0.50 and more than 0.22 below 0.84, so it is dropped to
+    keep RAG prompts focused and source citations clean.
+    """
+    if len(results) <= 1:
+        return results
+
+    top_score = max(float(score) for _doc, score in results)
+    if top_score < STRONG_MATCH_TOP_SCORE:
+        return results
+
+    min_keep_score = top_score - RELATIVE_NOISE_GAP
+    filtered = [
+        (doc, score)
+        for doc, score in results
+        if not (
+            float(score) < TAIL_NOISE_CEILING
+            and float(score) < min_keep_score
+        )
+    ]
+    return filtered or results[:1]
+
+
+def _result_chunk_signature(
+    results: Sequence[tuple[Document, float]],
+) -> frozenset[tuple[str, int | None]]:
+    """Build a stable set of chunk identities to detect duplicate retry results."""
+    return frozenset(
+        (
+            str(
+                doc.metadata.get("source_id")
+                or doc.metadata.get("source")
+                or doc.page_content[:64]
+            ),
+            doc.metadata.get("chunk_index"),
+        )
+        for doc, _score in results
+    )
 
 
 async def _run_internal_document_search(
@@ -113,28 +166,34 @@ async def _run_internal_document_search(
     messages = runtime.state.get("messages", [])
     chat_history = _get_prior_conversation_history(messages)
 
-    contextualizer = QueryContextualizer()
+    cleaned_query = query.strip()
 
-    try:
-        standalone_query = await contextualizer.contextualize(
-            question=query.strip(),
-            history=chat_history,
-        )
-        standalone_query = standalone_query.strip() or query.strip()
-    except Exception as exc:
-        logger.warning(
-            "Query contextualization failed (%s); using the original query.",
-            type(exc).__name__,
-        )
-        standalone_query = query.strip()
+    # Skip query contextualization when there is no prior conversation history
+    # (saves one full LLM round-trip and avoids distorting standalone queries).
+    if chat_history:
+        contextualizer = QueryContextualizer()
+        try:
+            standalone_query = await contextualizer.contextualize(
+                question=cleaned_query,
+                history=chat_history,
+            )
+            standalone_query = standalone_query.strip() or cleaned_query
+        except Exception as exc:
+            logger.warning(
+                "Query contextualization failed (%s); using the original query.",
+                type(exc).__name__,
+            )
+            standalone_query = cleaned_query
+    else:
+        standalone_query = cleaned_query
 
     evaluator = EvidenceSufficiencyEvaluator()
     planner = ResearchQueryPlanner()
     rag_chain = RAGChain(retriever=retriever)
 
     async def retrieve(candidate_query: str):
-        """Retrieve documents within the configured time limit."""
-        return await asyncio.wait_for(
+        """Retrieve documents within the configured time limit and filter tail noise."""
+        raw_results = await asyncio.wait_for(
             retriever.retrieve(
                 query=candidate_query,
                 k=k,
@@ -142,6 +201,11 @@ async def _run_internal_document_search(
                 user_id=user_id,
             ),
             timeout=DOCUMENT_RETRIEVAL_TIMEOUT_SECONDS,
+        )
+        return (
+            _filter_relevant_results(raw_results)
+            if score_threshold is None
+            else raw_results
         )
 
     try:
@@ -153,6 +217,7 @@ async def _run_internal_document_search(
                 "to definitively answer this question."
             )
 
+        initial_signature = _result_chunk_signature(results)
         evidence_privacy = _privacy_scope_for_results(results)
 
         with model_privacy_scope(evidence_privacy):
@@ -184,6 +249,19 @@ async def _run_internal_document_search(
                 alternative_results = await retrieve(alternative_query.strip())
 
                 if not alternative_results:
+                    return (
+                        "Insufficient evidence found in the documents "
+                        "to definitively answer this question."
+                    )
+
+                # If the alternative query retrieved only chunks we already
+                # evaluated as insufficient, skip a redundant second LLM call.
+                alt_signature = _result_chunk_signature(alternative_results)
+                if alt_signature.issubset(initial_signature):
+                    logger.info(
+                        "Alternative retrieval returned no new document chunks; "
+                        "skipping duplicate evidence evaluation."
+                    )
                     return (
                         "Insufficient evidence found in the documents "
                         "to definitively answer this question."
@@ -251,7 +329,7 @@ def create_internal_document_search_tool(
         query: str,
         runtime: ToolRuntime,
     ) -> str:
-        """Search the user's indexed documents for specific facts and evidence."""
+        """Search the shared knowledge base and user's private indexed documents."""
         return await _run_internal_document_search(
             query=query,
             runtime=runtime,
